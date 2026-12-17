@@ -1,9 +1,11 @@
 //! App icons. Popular apps have one built into the exe (see build.rs). For every other
-//! app the icon is fetched once, when the app first appears on screen, from the
-//! favicon of the website its winget listing names, and kept on disk afterwards.
+//! app the icon is downloaded once, when the app first comes near the screen, and kept on
+//! disk afterwards: Store apps use their Store logo, other apps their website's icon or
+//! their GitHub picture.
 
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use egui::{Color32, ColorImage};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 include!(concat!(env!("OUT_DIR"), "/icons.rs"));
 
@@ -37,12 +39,11 @@ pub fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba))
 }
 
-/// Decodes and shrinks to at most `max` pixels wide, so each icon costs little memory.
-pub fn decode_small(bytes: &[u8], max: usize) -> Option<egui::ColorImage> {
-    let img = decode(bytes)?;
+/// Shrinks to at most `max` pixels wide, so each icon costs little memory.
+fn shrink(img: ColorImage, max: usize) -> ColorImage {
     let [w, h] = img.size;
     if w <= max && h <= max {
-        return Some(img);
+        return img;
     }
     let (nw, nh) = (max, (h * max / w).max(1));
     let mut out = Vec::with_capacity(nw * nh * 4);
@@ -63,35 +64,31 @@ pub fn decode_small(bytes: &[u8], max: usize) -> Option<egui::ColorImage> {
             out.extend(acc.iter().map(|v| (v / n) as u8));
         }
     }
-    Some(egui::ColorImage::from_rgba_premultiplied([nw, nh], &out))
-}
-
-/// Width of a PNG, read from its header.
-fn png_width(b: &[u8]) -> u32 {
-    if b.len() > 24 && &b[1..4] == b"PNG" {
-        u32::from_be_bytes([b[16], b[17], b[18], b[19]])
-    } else {
-        0
-    }
+    egui::ColorImage::from_rgba_premultiplied([nw, nh], &out)
 }
 
 fn cache_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("Rustcrosoft Store").join("icons")
+    crate::winget::data_dir().unwrap_or_default().join("logos")
 }
 
-pub fn file_stem(id: &str) -> String {
+fn file_stem(id: &str) -> String {
     id.chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') { c.to_ascii_lowercase() } else { '_' })
         .collect()
 }
 
-/// Ids (as file names) whose icon, or lack of one, is already saved: quick to load.
-pub fn saved() -> std::collections::HashSet<String> {
-    let Ok(dir) = std::fs::read_dir(cache_dir()) else { return Default::default() };
-    dir.flatten()
-        .filter_map(|e| e.file_name().to_str()?.rsplit_once('.').map(|(stem, _)| stem.to_string()))
-        .collect()
+/// Size icons are saved at, and the size they are kept in memory at.
+const SAVED: usize = 96;
+const SHOWN: usize = 64;
+
+/// The saved answer for an app, if there is one: Some(None) means it has no icon.
+pub fn saved(id: &str) -> Option<Option<ColorImage>> {
+    let (dir, stem) = (cache_dir(), file_stem(id));
+    if let Ok(b) = std::fs::read(dir.join(format!("{stem}.png"))) {
+        return Some(decode(&b).map(|i| shrink(i, SHOWN)));
+    }
+    let age = std::fs::metadata(dir.join(format!("{stem}.none"))).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    (age < Duration::from_secs(14 * 86400)).then_some(None)
 }
 
 /// Microsoft Store ids look like 9NBLGGH4NNS1 or XP89DCGQ3K6VLD.
@@ -108,60 +105,276 @@ const SHARED_HOSTS: [&str; 8] = [
     "www.microsoft.com", "learn.microsoft.com", "marketplace.visualstudio.com",
 ];
 
-/// Gets an app's icon: from the disk cache, or else by looking up its website with
-/// `winget show` and downloading that site's favicon. Runs on a worker thread.
-/// Returns None when the app has no usable icon (that answer is remembered for 2 weeks).
-pub fn fetch(id: &str) -> Option<Vec<u8>> {
-    let dir = cache_dir();
-    let stem = file_stem(id);
-    let png = dir.join(format!("{stem}.png"));
-    let none = dir.join(format!("{stem}.none"));
-    if let Ok(b) = std::fs::read(&png) {
-        return Some(b);
-    }
-    let recent = |p: &PathBuf| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .map(|t| SystemTime::now().duration_since(t).unwrap_or_default() < Duration::from_secs(14 * 86400))
-            .unwrap_or(false)
-    };
-    if recent(&none) {
-        return None;
-    }
-    let _ = std::fs::create_dir_all(&dir);
+/// "app id <tab> website" and "store id <tab> logo address <tab> background colour", sorted
+/// by id (made by the scripts in tools/). They stay in the exe file and are searched there,
+/// so they cost next to no memory, and save starting winget for every icon.
+static APP_SITES: &str = include_str!("../data/app-sites.tsv");
+static STORE_LOGOS: &str = include_str!("../data/store-logos.tsv");
 
-    let found = (|| {
-        let info = crate::winget::details(id, guess_source(id)).ok()?;
-        let urls = ["Homepage", "Publisher Url", "Purchase Url"]
+/// Finds the line for `key` in a sorted table and returns what follows the first tab.
+fn look_up(table: &'static str, key: &str) -> Option<&'static str> {
+    let bytes = table.as_bytes();
+    let (mut lo, mut hi) = (0, bytes.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let start = bytes[..mid].iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+        let end = bytes[mid..].iter().position(|b| *b == b'\n').map_or(bytes.len(), |p| mid + p);
+        let (k, v) = table[start..end].split_once('\t')?;
+        match k.as_bytes().cmp(key.as_bytes()) {
+            std::cmp::Ordering::Equal => return Some(v),
+            std::cmp::Ordering::Less => lo = end + 1,
+            std::cmp::Ordering::Greater => hi = start,
+        }
+    }
+    None
+}
+
+/// An icon to download, and the colour to put behind it.
+#[derive(Clone, Debug, PartialEq)]
+struct Logo {
+    url: String,
+    back: Option<[u8; 3]>,
+}
+
+impl Logo {
+    /// The icon Google has saved for a website.
+    fn site(host: &str) -> Self {
+        let url = format!(
+            "https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=http://{host}&size=128"
+        );
+        Logo { url, back: None }
+    }
+    /// A picture from the Microsoft Store, which can resize it for us.
+    fn store(address: &str, colour: &str) -> Self {
+        let address = address.trim_start_matches("https://").trim_start_matches("http://");
+        let sep = if address.contains('?') { '&' } else { '?' };
+        let hex = |i: usize| colour.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+        let back = (|| Some([hex(0)?, hex(2)?, hex(4)?]))().filter(|_| colour.len() == 6);
+        Logo { url: format!("https://{address}{sep}w={SAVED}&h={SAVED}"), back }
+    }
+}
+
+enum Find {
+    Logo(Logo),
+    Nothing,
+    /// Not in the tables: an app that is newer than they are.
+    Unknown,
+}
+
+fn find(id: &str) -> Find {
+    let key = id.to_lowercase();
+    if guess_source(id) == "msstore" {
+        return match look_up(STORE_LOGOS, &key).and_then(|v| v.split_once('\t')) {
+            Some((address, colour)) => Find::Logo(Logo::store(address, colour)),
+            None => Find::Unknown,
+        };
+    }
+    match look_up(APP_SITES, &key) {
+        Some("-") => Find::Nothing,
+        Some(v) => Find::Logo(match v.strip_prefix('@') {
+            Some(owner) => Logo { url: format!("https://github.com/{owner}.png?size={SAVED}"), back: None },
+            None => Logo::site(v),
+        }),
+        None => Find::Unknown,
+    }
+}
+
+/// Picks the best logo out of a Microsoft Store product page (JSON).
+fn store_logo(json: &str) -> Option<Logo> {
+    let mut best: Option<(u32, &str, &str)> = None;
+    for part in json.split("\"ImageType\":\"").skip(1) {
+        let part = &part[..part.find('}').unwrap_or(part.len())];
+        let field = |name: &str| {
+            let v = part.split_once(&format!("\"{name}\":"))?.1;
+            v.trim_start_matches('"').split(['"', ',']).next()
+        };
+        let kind = part.split('"').next().unwrap_or("").to_ascii_lowercase();
+        let size = |n: &str| field(n).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let (w, h) = (size("Width"), size("Height"));
+        if (kind != "logo" && kind != "tile") || w != h {
+            continue;
+        }
+        // Lower is better: a logo that is big enough, then a tile that is, then anything.
+        let rank = match kind.as_str() {
+            "logo" if w >= 75 => w,
+            _ if w >= 100 => 100_000 + w,
+            _ => 1_000_000 - w,
+        };
+        let Some(url) = field("Url").filter(|u| !u.is_empty()) else { continue };
+        if best.is_none_or(|(r, ..)| rank < r) {
+            best = Some((rank, url, field("BackgroundColor").unwrap_or("")));
+        }
+    }
+    best.map(|(_, url, colour)| Logo::store(url, colour.trim_start_matches('#')))
+}
+
+type Found<'a> = &'a mut dyn FnMut(&str, Option<ColorImage>);
+
+/// Looks up and downloads the icons of several apps at once, calling `on` for each as it
+/// arrives (None: it has no icon). Runs on a worker thread.
+pub fn fetch(ids: &[String], on: Found) {
+    let dir = cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let (mut logos, mut store, mut other) = (Vec::new(), Vec::new(), Vec::new());
+    for id in ids {
+        match find(id) {
+            Find::Logo(l) => logos.push((id.clone(), l)),
+            Find::Nothing => on(id, None),
+            Find::Unknown if guess_source(id) == "msstore" => store.push(id.clone()),
+            Find::Unknown => other.push(id.clone()),
+        }
+    }
+    download(&dir, logos, on);
+
+    // Store apps that aren't in the table: ask the Store for their pages, all at once.
+    let pages: Vec<_> = store
+        .iter()
+        .map(|id| {
+            let url = format!(
+                "https://storeedgefd.dsx.mp.microsoft.com/v9.0/products/{id}?market=US&locale=en-us&deviceFamily=Windows.Desktop"
+            );
+            (url, dir.join(format!("{}.page", file_stem(id))))
+        })
+        .collect();
+    let mut found = Vec::new();
+    crate::web::download_all(&pages, &mut |i, code| {
+        let logo = std::fs::read_to_string(&pages[i].1).ok().and_then(|t| store_logo(&t));
+        let _ = std::fs::remove_file(&pages[i].1);
+        match logo {
+            Some(l) if code == 200 => found.push((store[i].clone(), l)),
+            _ => finish(&dir, &store[i], None, code == 200 || code == 404, on),
+        }
+    });
+    download(&dir, found, on);
+
+    // Brand new winget apps: winget knows their website.
+    for id in other {
+        let Ok(info) = crate::winget::details(&id, "winget") else {
+            on(&id, None);
+            continue;
+        };
+        let host = ["Homepage", "Publisher Url", "Purchase Url"]
             .iter()
-            .filter_map(|k| info.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone()));
-        let host = urls
-            .filter_map(|u| crate::web::host(&u))
-            .find(|h| !SHARED_HOSTS.contains(&h.as_str())
+            .filter_map(|k| info.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)))
+            .filter_map(|(_, u)| crate::web::host(u))
+            .find(|h| {
+                !SHARED_HOSTS.contains(&h.as_str())
                     && !h.ends_with(".github.io")
                     && h != "google.com"
-                    && !h.ends_with(".google.com"))?;
-        let tmp = dir.join(format!("{stem}.part"));
-        let url = format!("https://www.google.com/s2/favicons?domain={host}&sz=128");
-        if !crate::web::download(&url, &tmp, 15) {
-            return None;
-        }
-        let bytes = std::fs::read(&tmp).ok();
-        let _ = std::fs::remove_file(&tmp);
-        // Tiny 16 px favicons look blurry blown up; a letter tile looks better.
-        bytes.filter(|b| png_width(b) >= 32 && decode(b).is_some())
-    })();
-
-    match &found {
-        Some(b) => {
-            let _ = std::fs::write(&png, b);
-            let _ = std::fs::remove_file(&none);
-        }
-        None => {
-            let _ = std::fs::write(&none, b"");
+                    && !h.ends_with(".google.com")
+            });
+        match host {
+            Some(h) => download(&dir, vec![(id, Logo::site(&h))], on),
+            None => finish(&dir, &id, None, true, on),
         }
     }
-    found
+}
+
+fn download(dir: &Path, logos: Vec<(String, Logo)>, on: Found) {
+    let files: Vec<_> =
+        logos.iter().map(|(id, l)| (l.url.clone(), dir.join(format!("{}.part", file_stem(id))))).collect();
+    crate::web::download_all(&files, &mut |i, code| {
+        let (id, logo) = &logos[i];
+        let img = std::fs::read(&files[i].1).ok().filter(|_| code == 200).and_then(|b| tidy(&b, logo.back));
+        let _ = std::fs::remove_file(&files[i].1);
+        // With no connection nothing is learned, so nothing is remembered.
+        finish(dir, id, img, code == 200 || code == 404, on);
+    });
+}
+
+/// Saves the answer for an app and passes it on.
+fn finish(dir: &Path, id: &str, img: Option<ColorImage>, remember: bool, on: Found) {
+    let stem = file_stem(id);
+    match &img {
+        Some(i) => {
+            if let Some(b) = encode(i) {
+                let _ = std::fs::write(dir.join(format!("{stem}.png")), b);
+            }
+        }
+        None if remember => {
+            let _ = std::fs::write(dir.join(format!("{stem}.none")), b"");
+        }
+        None => {}
+    }
+    on(id, img.map(|i| shrink(i, SHOWN)));
+}
+
+/// Makes a downloaded picture into a neat icon: trims empty edges, puts the app's colour
+/// behind it, and rounds square corners.
+fn tidy(bytes: &[u8], back: Option<[u8; 3]>) -> Option<ColorImage> {
+    let img = decode(bytes).or_else(|| crate::sys::decode_picture(bytes))?;
+    let [w, h] = img.size;
+    let at = |x: usize, y: usize| img.pixels[y * w + x];
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            if at(x, y).a() > 8 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+        }
+    }
+    // Tiny icons look blurry blown up; a letter tile looks better.
+    let side = x1.saturating_sub(x0).max(y1.saturating_sub(y0));
+    if side < 20 {
+        return None;
+    }
+    let solid = img.pixels.iter().all(|p| p.a() == 255);
+    let mut square = ColorImage::filled([side, side], Color32::TRANSPARENT);
+    let (ox, oy) = ((side - (x1 - x0)) / 2, (side - (y1 - y0)) / 2);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            square.pixels[(y - y0 + oy) * side + x - x0 + ox] = at(x, y);
+        }
+    }
+    let mut out = match back {
+        Some([r, g, b]) if !solid => {
+            let logo = shrink(square, SAVED * 5 / 8);
+            let n = logo.size[0];
+            let mut out = ColorImage::filled([SAVED, SAVED], Color32::from_rgb(r, g, b));
+            let o = (SAVED - n) / 2;
+            for y in 0..n {
+                for x in 0..n {
+                    let p = &mut out.pixels[(y + o) * SAVED + x + o];
+                    *p = p.blend(logo.pixels[y * n + x]);
+                }
+            }
+            out
+        }
+        _ => shrink(square, SAVED),
+    };
+    let n = out.size[0];
+    if solid || back.is_some() {
+        let r = n as f32 * 0.16;
+        // How far a pixel lies into a corner, along one side.
+        let into = |v: usize| (r - (v as f32 + 0.5)).max((v as f32 + 0.5) - (n as f32 - r)).max(0.0);
+        for y in 0..n {
+            for x in 0..n {
+                let cover = (r - into(x).hypot(into(y)) + 0.5).clamp(0.0, 1.0);
+                if cover < 1.0 {
+                    out.pixels[y * n + x] = out.pixels[y * n + x].gamma_multiply(cover);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn encode(img: &ColorImage) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut e = png::Encoder::new(&mut out, img.size[0] as u32, img.size[1] as u32);
+    e.set_color(png::ColorType::Rgba);
+    let mut w = e.write_header().ok()?;
+    let px: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    w.write_image_data(&px).ok()?;
+    w.finish().ok()?;
+    Some(out)
+}
+
+/// Removes the icon folder of versions up to 0.4.0, whose icons were lower quality.
+pub fn clean_old() {
+    if let Some(d) = crate::winget::data_dir() {
+        let _ = std::fs::remove_dir_all(d.join("icons"));
+    }
 }
 
 #[cfg(test)]
@@ -172,7 +385,7 @@ mod tests {
         for (id, bytes) in super::ICONS {
             let img = super::decode(bytes).unwrap_or_else(|| panic!("{id} did not decode"));
             assert_eq!(img.size, [96, 96], "{id}");
-            assert_eq!(super::decode_small(bytes, 64).unwrap().size, [64, 64]);
+            assert_eq!(super::shrink(img, 64).size, [64, 64]);
         }
     }
 
@@ -182,5 +395,39 @@ mod tests {
         assert_eq!(super::guess_source("XP89DCGQ3K6VLD"), "msstore");
         assert_eq!(super::guess_source("Discord.Discord"), "winget");
         assert_eq!(super::file_stem("Foo.Bar/../x"), "foo.bar_.._x");
+    }
+
+    #[test]
+    fn tables_are_sorted_and_found() {
+        use super::*;
+        for t in [APP_SITES, STORE_LOGOS] {
+            let keys: Vec<&str> = t.lines().map(|l| l.split('\t').next().unwrap()).collect();
+            assert!(keys.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes()));
+            for k in keys.iter().step_by(37).chain([&keys[0], keys.last().unwrap()]) {
+                assert!(look_up(t, k).is_some(), "{k}");
+            }
+        }
+        assert_eq!(look_up(APP_SITES, "videolan.vlc"), Some("www.videolan.org"));
+        assert_eq!(look_up(APP_SITES, "no.such.app"), None);
+        assert_eq!(look_up(APP_SITES, ""), None);
+    }
+
+    #[test]
+    fn store_pages() {
+        let j = r##"{"Images":[{"ImageType":"logo","BackgroundColor":"#0078D4","Url":"https://x.com/a","Height":50,"Width":50},{"ImageType":"tile","BackgroundColor":"","Url":"https://x.com/t","Height":150,"Width":150},{"ImageType":"logo","BackgroundColor":"#0078D4","Url":"https://x.com/b","Height":100,"Width":100}]}"##;
+        let l = super::store_logo(j).unwrap();
+        assert_eq!((l.url.as_str(), l.back), ("https://x.com/b?w=96&h=96", Some([0, 0x78, 0xd4])));
+        assert!(super::store_logo("{}").is_none());
+    }
+
+    /// Times a screenful of icons that have never been loaded.
+    #[test]
+    #[ignore]
+    fn live_speed() {
+        let t = std::time::Instant::now();
+        let ids = ["9WZDNCRFJ3TJ", "9NKSQGP7F2NH", "9MSMLRH6LZF3", "XP89DCGQ3K6VLD", "SweetScape.010Editor",
+            "VideoLAN.VLC", "0-don.clippy", "BlenderFoundation.Blender", "Inkscape.Inkscape", "WildfireGames.0AD"]
+            .map(String::from);
+        super::fetch(&ids, &mut |id, img| println!("{:.2}s {id} {:?}", t.elapsed().as_secs_f32(), img.map(|i| i.size)));
     }
 }

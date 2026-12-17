@@ -17,22 +17,38 @@ fn curl() -> Command {
     c
 }
 
-/// Downloads an https URL into a file. Returns false on any error (and removes the partial file).
-pub fn download(url: &str, to: &Path, max_secs: u32) -> bool {
-    if !url.starts_with("https://") {
-        return false;
+/// Downloads many files side by side in one curl. Calls `on` with each file's number and
+/// HTTP status (0: no connection) the moment it's done.
+pub fn download_all(files: &[(String, std::path::PathBuf)], on: &mut dyn FnMut(usize, u16)) {
+    use std::io::BufRead;
+    if files.is_empty() {
+        return;
     }
-    let ok = curl()
-        .args(["--max-time", &max_secs.to_string(), "-o"])
-        .arg(to)
-        .arg(url)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        let _ = std::fs::remove_file(to);
+    let mut c = curl();
+    // -w to stderr, because curl holds back what it writes to stdout until the end.
+    c.args(["-Z", "--parallel-immediate", "--parallel-max", "16", "--max-time", "20", "--no-show-error"])
+        .args(["-w", "%{stderr}%{urlnum} %{http_code}\n"]);
+    for (url, to) in files {
+        c.arg("-o").arg(to).arg(url);
     }
-    ok
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let mut done = vec![false; files.len()];
+    if let Ok(mut child) = c.spawn() {
+        if let Some(out) = child.stderr.take() {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let mut f = line.split_whitespace().map(str::parse::<usize>);
+                if let (Some(Ok(i)), Some(Ok(code))) = (f.next(), f.next()) {
+                    if i < done.len() && !std::mem::replace(&mut done[i], true) {
+                        on(i, code as u16);
+                    }
+                }
+            }
+        }
+        let _ = child.wait();
+    }
+    for i in (0..files.len()).filter(|&i| !done[i]) {
+        on(i, 0);
+    }
 }
 
 /// Starts a download that carries on from whatever is already in `to`. The server's

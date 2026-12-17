@@ -1,6 +1,6 @@
 [package]
 name = "rustcrosoft-store"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "A tiny, fast app store for Windows, built on winget"
 
@@ -14,7 +14,7 @@ egui_software_backend = { path = "vendor/egui_software_backend", features = ["ra
 png = "0.17"
 # The Microsoft Store's download queue: progress, pause and cancel for Store apps.
 # (0.54 is the newest version we found that still has this part of Windows.)
-windows = { version = "0.54", features = ["ApplicationModel_Store_Preview_InstallControl", "Foundation_Collections"] }
+windows = { version = "0.54", features = ["ApplicationModel_Store_Preview_InstallControl", "Foundation", "Foundation_Collections", "Win32_Foundation", "Win32_Graphics_Imaging", "Win32_Security", "Win32_System_Com", "Win32_System_Memory"] }
 
 [build-dependencies]
 # Puts the logo into the exe as its icon.

@@ -326,51 +326,104 @@ fn parse_installer(text: &str) -> Option<Installer> {
 
 // ---------- the whole winget catalog ----------
 
-/// One app in the full catalog, stored compactly (about 17,000 of these).
-pub struct Entry {
-    pub name: Box<str>,
-    pub id: Box<str>,
-    pub version: Box<str>,
-    /// Lowercased "name id", for fast local search.
-    pub key: Box<str>,
-    /// Length of the name part of key.
-    name_len: usize,
+/// The full winget catalog (about 17,000 apps), kept as one block of text: much smaller
+/// than a name, id and version allocated for each app.
+#[derive(Default)]
+pub struct Catalog {
+    /// "name <tab> id <tab> version <newline>", as in catalog.tsv.
+    text: String,
+    /// Where each line starts.
+    starts: Vec<u32>,
 }
 
-impl Entry {
-    fn new(name: &str, id: &str, version: &str) -> Self {
-        let lower = name.to_lowercase();
-        Entry {
-            name_len: lower.len(),
-            key: format!("{} {}", lower, id.to_lowercase()).into(),
-            name: name.into(),
-            id: id.into(),
-            version: version.into(),
-        }
-    }
+/// One app in the catalog.
+#[derive(Clone, Copy)]
+pub struct Entry<'a> {
+    pub name: &'a str,
+    pub id: &'a str,
+    pub version: &'a str,
+}
+
+impl Entry<'_> {
     pub fn package(&self) -> Package {
         Package {
-            name: self.name.to_string(),
-            id: self.id.to_string(),
-            version: self.version.to_string(),
+            name: self.name.into(),
+            id: self.id.into(),
+            version: self.version.into(),
             source: "winget".into(),
             ..Default::default()
         }
     }
 }
 
+impl Catalog {
+    fn parse(mut text: String) -> Self {
+        text.shrink_to_fit();
+        let mut starts = Vec::with_capacity(text.bytes().filter(|b| *b == b'\n').count() + 1);
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            if line.contains('\t') {
+                starts.push(at as u32);
+            }
+            at += line.len();
+        }
+        Catalog { text, starts }
+    }
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+    pub fn get(&self, i: usize) -> Entry<'_> {
+        let line = self.text[self.starts[i] as usize..].lines().next().unwrap_or("");
+        let mut f = line.split('\t');
+        let mut next = || f.next().unwrap_or("");
+        Entry { name: next(), id: next(), version: next() }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = Entry<'_>> {
+        (0..self.len()).map(|i| self.get(i))
+    }
+    /// Whether the name or id of app `i` contains `q` (lowercase). `key` is scratch space.
+    pub fn matches(&self, i: usize, q: &str, key: &mut String) -> bool {
+        lower(&self.get(i), key);
+        key.contains(q)
+    }
+}
+
+/// Writes "name id" in lowercase into `out`; returns the length of the name.
+fn lower(e: &Entry, out: &mut String) -> usize {
+    let add = |s: &str, out: &mut String| {
+        if s.is_ascii() {
+            let at = out.len();
+            out.push_str(s);
+            out[at..].make_ascii_lowercase();
+        } else {
+            out.push_str(&s.to_lowercase());
+        }
+    };
+    out.clear();
+    add(e.name, out);
+    let n = out.len();
+    out.push(' ');
+    add(e.id, out);
+    n
+}
+
 /// Lists every app in the winget catalog (`--id .` matches every id). Takes ~4 seconds.
-pub fn list_all() -> Result<Vec<Entry>, String> {
+pub fn list_all() -> Result<Catalog, String> {
     let (_, text) = run(&["search", "--id", ".", "--source", "winget"])?;
-    let mut all: Vec<Entry> = parse_table(&text, false)
-        .into_iter()
-        .map(|p| Entry::new(&p.name, &p.id, &p.version))
-        .collect();
+    let mut all = parse_table(&text, false);
+    drop(text);
     if all.is_empty() {
         return Err("Could not read the app catalog from winget.".into());
     }
-    all.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    Ok(all)
+    all.sort_by_cached_key(|a| a.name.to_lowercase());
+    let mut text = String::with_capacity(all.len() * 70);
+    for p in all {
+        text.push_str(&format!("{}\t{}\t{}\n", p.name, p.id, p.version));
+    }
+    Ok(Catalog::parse(text))
 }
 
 /// Parts of Windows and developer plumbing rather than apps: runtimes, redistributables,
@@ -456,49 +509,40 @@ pub fn data_dir() -> Option<std::path::PathBuf> {
 }
 
 /// The catalog saved last time, and whether it is less than a day old.
-pub fn load_catalog_cache() -> Option<(Vec<Entry>, bool)> {
+pub fn load_catalog_cache() -> Option<(Catalog, bool)> {
     let path = data_dir()?.join("catalog.tsv");
     let age = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().unwrap_or_default();
     let text = std::fs::read_to_string(path).ok()?;
-    let all: Vec<Entry> = text
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split('\t');
-            Some(Entry::new(f.next()?, f.next()?, f.next().unwrap_or("")))
-        })
-        .collect();
+    let all = Catalog::parse(text);
     if all.len() < 100 {
         return None;
     }
     Some((all, age < std::time::Duration::from_secs(24 * 3600)))
 }
 
-pub fn save_catalog_cache(all: &[Entry]) {
+pub fn save_catalog_cache(all: &Catalog) {
     let Some(dir) = data_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
-    let mut text = String::with_capacity(all.len() * 70);
-    for e in all {
-        text.push_str(&format!("{}\t{}\t{}\n", e.name, e.id, e.version));
-    }
-    let _ = std::fs::write(dir.join("catalog.tsv"), text);
+    let _ = std::fs::write(dir.join("catalog.tsv"), &all.text);
 }
 
 /// Instant search over the local catalog, best matches first.
-pub fn search_local(all: &[Entry], query: &str, limit: usize) -> Vec<Package> {
+pub fn search_local(all: &Catalog, query: &str, limit: usize) -> Vec<Package> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Vec::new();
     }
     let mut hits: Vec<(u8, usize)> = Vec::new();
+    let mut key = String::new();
     for (i, e) in all.iter().enumerate() {
-        let Some(pos) = e.key.find(&q) else { continue };
-        let name_len = e.name_len;
-        let name = &e.key[..name_len];
+        let name_len = lower(&e, &mut key);
+        let Some(pos) = key.find(&q) else { continue };
+        let name = &key[..name_len];
         let score = if name == q {
             0
         } else if pos == 0 {
             1
-        } else if pos < name_len && e.key.as_bytes()[pos - 1] == b' ' {
+        } else if pos < name_len && key.as_bytes()[pos - 1] == b' ' {
             2 // a word in the name starts with it
         } else if pos < name_len {
             3
@@ -507,8 +551,8 @@ pub fn search_local(all: &[Entry], query: &str, limit: usize) -> Vec<Package> {
         };
         hits.push((score, i));
     }
-    hits.sort_by_key(|&(s, i)| (s, all[i].name.len(), i));
-    hits.into_iter().take(limit).map(|(_, i)| all[i].package()).collect()
+    hits.sort_by_key(|&(s, i)| (s, all.get(i).name.len(), i));
+    hits.into_iter().take(limit).map(|(_, i)| all.get(i).package()).collect()
 }
 
 // ---------- cache, so the app shows what is installed the moment it opens ----------
@@ -665,13 +709,14 @@ License: GPL-3.0\n";
 
     #[test]
     fn local_search_ranks_best_matches_first() {
-        let all = vec![
-            Entry::new("BetterDiscord CLI", "betterdiscord.cli", "1.0"),
-            Entry::new("Beeper", "Beeper.Beeper", "4.3"),
-            Entry::new("Discord", "Discord.Discord", "1.0.9274"),
-            Entry::new("Discord (x86)", "Discord.Discord.x86", "1.0"),
-            Entry::new("Café Über", "Cafe.Uber", "1"),
+        let text = [
+            "BetterDiscord CLI\tbetterdiscord.cli\t1.0\n",
+            "Beeper\tBeeper.Beeper\t4.3\n",
+            "Discord\tDiscord.Discord\t1.0.9274\n",
+            "Discord (x86)\tDiscord.Discord.x86\t1.0\n",
+            "Café Über\tCafe.Uber\t1\n",
         ];
+        let all = Catalog::parse(text.concat());
         let r = search_local(&all, "discord", 10);
         let ids: Vec<&str> = r.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["Discord.Discord", "Discord.Discord.x86", "betterdiscord.cli"]);

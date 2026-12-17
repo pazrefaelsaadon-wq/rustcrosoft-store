@@ -281,11 +281,11 @@ enum Msg {
     Details { id: String, result: Result<Vec<(String, String)>, String> },
     ActionDone { id: String, name: String, verb: Verb, outcome: Outcome },
     /// The full catalog; `more` is true when a fresher copy is still on its way.
-    All { result: Result<Vec<winget::Entry>, String>, more: bool },
+    All { result: Result<winget::Catalog, String>, more: bool },
     /// Microsoft Store apps found so far; done once every search has finished.
     Store { list: Vec<Package>, done: bool },
     /// An icon fetched by a worker (None: the app has no usable icon).
-    Icon { id: String, png: Option<Vec<u8>> },
+    Icon { id: String, img: Option<egui::ColorImage> },
     /// Whether a newer Rustcrosoft Store is out.
     SelfCheck(Result<Option<update::Release>, String>),
     /// The new setup failed to download or start.
@@ -306,6 +306,8 @@ enum SelfUpdate {
 struct IconJobs {
     queue: Vec<String>,
     working: HashSet<String>,
+    /// Not on disk: these have to be downloaded.
+    missing: HashSet<String>,
 }
 
 enum Action {
@@ -368,7 +370,9 @@ pub struct App {
     featured: usize,
 
     /// Every app in the winget catalog, for browsing and instant search.
-    all: Vec<winget::Entry>,
+    all: winget::Catalog,
+    /// The "All apps" filter text and the apps it matches.
+    all_shown: std::cell::RefCell<(String, Vec<u32>)>,
     pub all_loading: bool,
     all_filter: String,
     /// Indexes into ll of real apps (no runtimes, drivers, SDKs...), for browsing.
@@ -379,10 +383,11 @@ pub struct App {
     /// The Apps page shows the Microsoft Store list (the default).
     pub store_tab: bool,
     /// Decoded icon textures, made the first time each icon is shown.
-    icon_cache: std::cell::RefCell<HashMap<String, Option<egui::TextureHandle>>>,
+    /// Loaded icons (None: the app has none), and the frame each was last drawn in.
+    icon_cache: std::cell::RefCell<HashMap<String, (Option<egui::TextureHandle>, u64)>>,
     /// Icons shown this frame that aren't loaded yet; handed to the workers after drawing.
     icon_want: std::cell::RefCell<Vec<String>>,
-    icon_jobs: Arc<Mutex<IconJobs>>,
+    icon_jobs: Arc<(Mutex<IconJobs>, std::sync::Condvar)>,
 
     self_update: SelfUpdate,
     self_progress: Arc<Mutex<f32>>,
@@ -391,8 +396,6 @@ pub struct App {
     /// Distance the page still has to glide, and when it last moved.
     scroll_left: f32,
     scroll_at: Option<Instant>,
-    /// Icons already on disk (file names), which load fast enough to show mid-scroll.
-    icons_saved: HashSet<String>,
 
     was_focused: bool,
     trim_due: Option<Instant>,
@@ -406,6 +409,7 @@ impl App {
 
         let (tx, rx) = channel();
         jobs::clean_leftovers();
+        icons::clean_old();
         // Show what we knew last time immediately, then refresh in the background.
         let (installed, updates) = winget::load_cache();
         let featured = (std::time::SystemTime::now()
@@ -446,7 +450,8 @@ impl App {
             filter: String::new(),
             category: None,
             featured,
-            all: Vec::new(),
+            all: Default::default(),
+            all_shown: Default::default(),
             all_loading: false,
             all_filter: String::new(),
             browse: Vec::new(),
@@ -461,7 +466,6 @@ impl App {
             self_checked: Instant::now(),
             scroll_left: 0.0,
             scroll_at: None,
-            icons_saved: icons::saved(),
             was_focused: true,
             trim_due: None,
         };
@@ -477,49 +481,84 @@ impl App {
     }
 
     /// Three threads that fetch the icons of apps on screen, top to bottom.
+    /// One thread loads saved icons from disk; two download the missing ones, a screenful
+    /// at a time. Kept apart so a slow download never holds up a saved icon.
     fn start_icon_workers(&self) {
-        for _ in 0..3 {
-            let (jobs, tx, ctx) = (self.icon_jobs.clone(), self.tx.clone(), self.ctx.clone());
-            thread::spawn(move || loop {
-                let next = {
+        for lane in 0..3 {
+            let (shared, tx, ctx) = (self.icon_jobs.clone(), self.tx.clone(), self.ctx.clone());
+            let disk = lane == 0;
+            let work = move || loop {
+                let (jobs, wake) = &*shared;
+                let ids: Vec<String> = {
                     let mut j = jobs.lock().unwrap();
-                    if j.queue.is_empty() {
-                        None
-                    } else {
-                        let id = j.queue.remove(0);
-                        j.working.insert(id.clone());
-                        Some(id)
+                    loop {
+                        let IconJobs { queue, working, missing } = &mut *j;
+                        let max = if disk { 1 } else { 12 };
+                        let mut ids = Vec::new();
+                        queue.retain(|id| {
+                            let take = ids.len() < max && missing.contains(id) != disk;
+                            if take {
+                                ids.push(id.clone());
+                            }
+                            !take
+                        });
+                        if !ids.is_empty() {
+                            working.extend(ids.iter().cloned());
+                            break ids;
+                        }
+                        j = wake.wait(j).unwrap();
                     }
                 };
-                let Some(id) = next else {
-                    thread::sleep(Duration::from_millis(120));
-                    continue;
+                let send = |id: &str, img| {
+                    let _ = tx.send(Msg::Icon { id: id.into(), img });
+                    let mut j = jobs.lock().unwrap();
+                    j.working.remove(id);
+                    j.missing.remove(id);
+                    drop(j);
+                    ctx.request_repaint();
                 };
-                let png = icons::fetch(&id);
-                let _ = tx.send(Msg::Icon { id: id.clone(), png });
-                jobs.lock().unwrap().working.remove(&id);
-                ctx.request_repaint();
-            });
+                if !disk {
+                    icons::fetch(&ids, &mut |id, img| send(id, img));
+                    continue;
+                }
+                let id = &ids[0];
+                if let Some(img) = icons::saved(id) {
+                    send(id, img);
+                } else {
+                    let mut j = jobs.lock().unwrap();
+                    j.working.remove(id);
+                    j.missing.insert(id.clone());
+                    j.queue.push(id.clone());
+                    drop(j);
+                    wake.notify_all();
+                }
+            };
+            let _ = thread::Builder::new().stack_size(512 << 10).spawn(work);
         }
+    }
+
+    /// Asks for icons of apps that are about to scroll into view.
+    fn load_ahead<'a>(&self, ids: impl Iterator<Item = &'a str>) {
+        let cache = self.icon_cache.borrow();
+        let new = |id: &&str| !cache.contains_key(&id.to_lowercase()) && icons::bytes_for(id).is_none();
+        self.icon_want.borrow_mut().extend(ids.filter(new).map(String::from));
     }
 
     /// Hands the icons this frame wanted to the workers. Icons that scrolled away
     /// before their turn are dropped, so only what's on screen gets fetched.
     fn sync_icon_queue(&self) {
         let want = std::mem::take(&mut *self.icon_want.borrow_mut());
-        let mut j = self.icon_jobs.lock().unwrap();
+        let (jobs, wake) = &*self.icon_jobs;
+        let mut j = jobs.lock().unwrap();
         let mut seen = HashSet::new();
-        let queue: Vec<String> = want
-            .into_iter()
-            // While scrolling only load saved icons; looking up new ones waits for a rest.
-            .filter(|id| !self.scrolling() || self.icons_saved.contains(&icons::file_stem(id)))
-            .filter(|id| !j.working.contains(id) && seen.insert(id.clone()))
-            .collect();
-        j.queue = queue;
+        j.queue = want.into_iter().filter(|id| !j.working.contains(id) && seen.insert(id.clone())).collect();
+        if !j.queue.is_empty() {
+            wake.notify_all();
+        }
     }
 
     pub fn icons_busy(&self) -> bool {
-        let j = self.icon_jobs.lock().unwrap();
+        let j = self.icon_jobs.0.lock().unwrap();
         !j.queue.is_empty() || !j.working.is_empty()
     }
 
@@ -596,8 +635,11 @@ impl App {
             .borrow_mut()
             .entry("__logo__".into())
             .or_insert_with(|| {
-                icons::decode(sys::LOGO_PNG).map(|img| ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR))
+                let img = icons::decode(sys::LOGO_PNG);
+                // u64::MAX: never counts as unused.
+                (img.map(|img| ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR)), u64::MAX)
             })
+            .0
             .clone();
         if let Some(t) = tex {
             ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -608,13 +650,17 @@ impl App {
     /// and for apps that have no icon).
     fn icon(&self, ui: &Ui, rect: Rect, name: &str, id: &str) {
         let key = id.to_lowercase();
-        let known = self.icon_cache.borrow().get(&key).cloned();
+        let now = ui.ctx().cumulative_pass_nr();
+        let known = self.icon_cache.borrow_mut().get_mut(&key).map(|v| {
+            v.1 = now;
+            v.0.clone()
+        });
         let tex = match known {
             Some(t) => t,
             None => match icons::bytes_for(id).and_then(icons::decode) {
                 Some(img) => {
                     let t = ui.ctx().load_texture(format!("icon-{key}"), img, egui::TextureOptions::LINEAR);
-                    self.icon_cache.borrow_mut().insert(key, Some(t.clone()));
+                    self.icon_cache.borrow_mut().insert(key, (Some(t.clone()), now));
                     Some(t)
                 }
                 None => {
@@ -781,10 +827,6 @@ impl App {
         });
     }
 
-    fn scrolling(&self) -> bool {
-        self.scroll_at.is_some()
-    }
-
     /// Turns each notch of the mouse wheel into a short glide. Returns while the page
     /// still moves, so the next frame is asked for.
     fn smooth_scroll(&mut self, ctx: &egui::Context) {
@@ -883,10 +925,11 @@ impl App {
                     match result {
                         Ok(list) => {
                             self.all = list;
+                            self.all_shown.take();
                             self.browse = (0..self.all.len() as u32)
                                 .filter(|&i| {
-                                    let e = &self.all[i as usize];
-                                    !winget::is_system(&e.name, &e.id)
+                                    let e = self.all.get(i as usize);
+                                    !winget::is_system(e.name, e.id)
                                 })
                                 .collect();
                             if self.page == Page::Search && !self.searched_for.is_empty() {
@@ -911,16 +954,20 @@ impl App {
                         self.trim_soon();
                     }
                 }
-                Msg::Icon { id, png } => {
-                    self.icons_saved.insert(icons::file_stem(&id));
+                Msg::Icon { id, img } => {
+                    let now = self.ctx.cumulative_pass_nr();
                     let mut cache = self.icon_cache.borrow_mut();
-                    if cache.len() > 600 {
-                        cache.clear(); // keeps memory bounded; icons reload from disk quickly
+                    // Keep the icons seen last; others come back from disk in an instant.
+                    if cache.len() >= 160 {
+                        let mut seen: Vec<u64> = cache.values().map(|v| v.1).collect();
+                        seen.sort_unstable();
+                        let old = seen[seen.len() / 2].min(now.saturating_sub(3));
+                        cache.retain(|_, v| v.1 > old);
                     }
-                    let tex = png.and_then(|b| icons::decode_small(&b, 64)).map(|img| {
+                    let tex = img.map(|img| {
                         self.ctx.load_texture(format!("icon-{}", id.to_lowercase()), img, egui::TextureOptions::LINEAR)
                     });
-                    cache.insert(id.to_lowercase(), tex);
+                    cache.insert(id.to_lowercase(), (tex, now));
                 }
                 Msg::SelfCheck(r) => {
                     if self.self_update != SelfUpdate::Installing {
@@ -1439,25 +1486,29 @@ impl App {
             return;
         }
         let f = self.all_filter.trim().to_lowercase();
-        let shown: Vec<u32> = if f.is_empty() {
-            Vec::new()
-        } else {
-            self.browse.iter().copied().filter(|&i| self.all[i as usize].key.contains(&f)).collect()
-        };
+        let mut filtered = self.all_shown.borrow_mut();
+        if filtered.0 != f {
+            let mut key = String::new();
+            let shown = self.browse.iter().copied().filter(|&i| self.all.matches(i as usize, &f, &mut key)).collect();
+            *filtered = (f.clone(), shown);
+        }
+        let shown = &filtered.1;
         let n = if f.is_empty() { self.browse.len() } else { shown.len() };
         if n == 0 {
             note(ui, &t, "No apps match that filter.");
             return;
         }
-        list_box(ui, &t, n, |ui, i| {
-            let e = &self.all[(if f.is_empty() { self.browse[i] } else { shown[i] }) as usize];
+        let at = |i: usize| self.all.get((if f.is_empty() { self.browse[i] } else { shown[i] }) as usize);
+        let next = list_box(ui, &t, n, |ui, i| {
+            let e = at(i);
             let sub = if e.version.is_empty() { e.id.to_string() } else { format!("{}   ·   {}", e.version, e.id) };
-            let (resp, right) = self.row(ui, i, &e.name, &e.id, &sub);
+            let (resp, right) = self.row(ui, i, e.name, e.id, &sub);
             let b = Rect::from_min_size(pos2(right.right() - 108.0, right.center().y - 16.0), vec2(108.0, 32.0));
             if !self.row_buttons(ui, b, &e.package(), actions) && resp.clicked() {
                 actions.push(Action::Open(AppRef::from_package(&e.package())));
             }
         });
+        self.load_ahead(next.map(|i| at(i).id));
     }
 
     /// Microsoft Store apps.
@@ -1506,7 +1557,7 @@ impl App {
             note(ui, &t, "No apps match that filter.");
             return;
         }
-        list_box(ui, &t, shown.len(), |ui, i| {
+        let next = list_box(ui, &t, shown.len(), |ui, i| {
             let p = &self.store[shown[i]];
             let (resp, right) = self.row(ui, i, &p.name, &p.id, "Microsoft Store");
             let b = Rect::from_min_size(pos2(right.right() - 108.0, right.center().y - 16.0), vec2(108.0, 32.0));
@@ -1514,6 +1565,7 @@ impl App {
                 actions.push(Action::Open(AppRef::from_package(p)));
             }
         });
+        self.load_ahead(next.map(|i| self.store[shown[i]].id.as_str()));
     }
 
     fn library(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -2131,9 +2183,10 @@ fn card_frame(t: &T) -> egui::Frame {
 
 /// A rounded box holding rows separated by thin lines, like Windows 11 settings lists.
 /// Only the rows on screen are drawn, so a list of 17,000 apps costs the same as 10.
-fn list_box(ui: &mut Ui, t: &T, n: usize, mut row: impl FnMut(&mut Ui, usize)) {
+/// Returns the rows just below the screen, whose icons are worth loading next.
+fn list_box(ui: &mut Ui, t: &T, n: usize, mut row: impl FnMut(&mut Ui, usize)) -> std::ops::Range<usize> {
     if n == 0 {
-        return;
+        return 0..0;
     }
     let top = ui.cursor().top();
     let total = n as f32 * ROW_H;
@@ -2158,6 +2211,7 @@ fn list_box(ui: &mut Ui, t: &T, n: usize, mut row: impl FnMut(&mut Ui, usize)) {
         ui.add_space((n - last) as f32 * ROW_H);
     }
     ui.spacing_mut().item_spacing.y = old;
+    last..(last + 12).min(n)
 }
 
 fn loading(ui: &mut Ui, t: &T, text: &str) {
@@ -2177,14 +2231,16 @@ fn note(ui: &mut Ui, t: &T, text: &str) {
 
 // ---------- start ----------
 
-struct Window(App);
+struct Window(App, Instant);
 
 impl egui_software_backend::App for Window {
     fn ui(&mut self, ui: &mut Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
-        // Keep in step with the screen while gliding, for even motion.
-        if self.0.scrolling() {
+        // Keep in step with the screen: even motion when gliding, and no more frames than
+        // can be seen while something spins.
+        if self.1.elapsed() < Duration::from_millis(30) {
             sys::wait_for_screen();
         }
+        self.1 = Instant::now();
         self.0.draw(ui);
     }
 }
@@ -2211,7 +2267,7 @@ fn main() {
         .viewport_builder(viewport)
         // Draw straight to the window: faster when scrolling, and no extra copies in memory.
         .caching(false);
-    let result = egui_software_backend::run_app_with_software_backend(settings, |ctx| Window(App::new(ctx)));
+    let result = egui_software_backend::run_app_with_software_backend(settings, |ctx| Window(App::new(ctx), Instant::now()));
     if let (Err(e), Some(dir)) = (&result, winget::data_dir()) {
         // Leave a trace of why the window closed.
         let _ = std::fs::write(dir.join("error.txt"), format!("{e}\n{e:?}\n"));

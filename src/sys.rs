@@ -8,13 +8,13 @@ pub const SEMIBOLD: &str = "semibold";
 /// Uses the fonts Windows already has instead of bundling our own (smaller exe, less RAM).
 pub fn install_fonts(ctx: &egui::Context) {
     let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
-    let read = |names: &[&str]| names.iter().find_map(|n| std::fs::read(format!("{dir}{n}")).ok());
+    let read = |names: &[&str]| names.iter().find_map(|n| map_file(&format!("{dir}{n}")));
 
     let mut fonts = FontDefinitions::empty();
     let mut add = |key: &str, names: &[&str]| -> bool {
         match read(names) {
             Some(bytes) => {
-                fonts.font_data.insert(key.into(), Arc::new(FontData::from_owned(bytes)));
+                fonts.font_data.insert(key.into(), Arc::new(FontData::from_static(bytes)));
                 true
             }
             None => false,
@@ -56,6 +56,45 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Monospace, monospace);
     fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), semibold);
     ctx.set_fonts(fonts);
+}
+
+/// Opens a file as memory for as long as the app runs. Windows shares it with every other
+/// program and loads only the parts that are used, unlike reading a copy of it.
+fn map_file(path: &str) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::{Foundation::HANDLE, System::Memory::*};
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    unsafe {
+        let map = CreateFileMappingW(HANDLE(file.as_raw_handle() as _), None, PAGE_READONLY, 0, 0, PCWSTR::null()).ok()?;
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        (!view.Value.is_null()).then(|| std::slice::from_raw_parts(view.Value as *const u8, len))
+    }
+}
+
+/// Decodes any picture Windows can (JPEG, ICO, WebP...).
+pub fn decode_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
+    use windows::Win32::{Graphics::Imaging::*, System::Com::*};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let dec = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let rgba = wic.CreateFormatConverter().ok()?;
+        rgba.Initialize(&frame, &GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+            .ok()?;
+        let (mut w, mut h) = (0, 0);
+        rgba.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 2048 || h > 2048 {
+            return None;
+        }
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        rgba.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+        Some(egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px))
+    }
 }
 
 /// Icon glyphs from Segoe Fluent Icons / Segoe MDL2 Assets.
