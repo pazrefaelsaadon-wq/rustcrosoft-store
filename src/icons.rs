@@ -370,6 +370,11 @@ fn encode(img: &ColorImage) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Forgets every saved icon.
+pub fn clear_saved() {
+    let _ = std::fs::remove_dir_all(cache_dir());
+}
+
 /// Removes the icon folder of versions up to 0.4.0, whose icons were lower quality.
 pub fn clean_old() {
     if let Some(d) = crate::winget::data_dir() {

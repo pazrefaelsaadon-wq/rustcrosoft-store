@@ -1,6 +1,6 @@
 [package]
 name = "rustcrosoft-store"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "A tiny, fast app store for Windows, built on winget"
 

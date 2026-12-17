@@ -95,6 +95,8 @@ pub fn run(dir: &str) {
     wait(&mut app, Duration::from_secs(30), |a| !a.details_loading_any());
     shot(&mut app, "6-app-page");
 
+    app.go(Page::Settings);
+    shot(&mut app, "8-settings");
     app.query.clear();
     app.go(Page::Home);
     app.set_light(true);

@@ -109,6 +109,8 @@ pub mod icon {
     pub const DELETE: &str = "\u{E74D}";
     pub const REFRESH: &str = "\u{E72C}";
     pub const LINK: &str = "\u{E71B}";
+    pub const SETTINGS: &str = "\u{E713}";
+    pub const INFO: &str = "\u{E946}";
     pub const THEME: &str = "\u{E790}";
     pub const WARNING: &str = "\u{E7BA}";
     pub const CHEVRON: &str = "\u{E76C}";

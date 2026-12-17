@@ -264,6 +264,7 @@ pub enum Page {
     Updates,
     Search,
     Detail(AppRef),
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -322,7 +323,10 @@ enum Action {
     Cancel(String),
     RefreshInstalled,
     RefreshUpdates,
-    ToggleTheme,
+    /// Light, dark, or (None) whatever Windows uses.
+    SetTheme(Option<bool>),
+    CheckSelf,
+    ClearLogos,
     SetCategory(Option<Category>),
     StoreTab,
     Featured(usize),
@@ -337,6 +341,8 @@ pub struct App {
     pub page: Page,
     history: Vec<Page>,
     pub light: bool,
+    /// The theme picked in Settings (None: same as Windows).
+    theme_choice: Option<bool>,
     t: T,
 
     pub query: String,
@@ -392,6 +398,7 @@ pub struct App {
     self_update: SelfUpdate,
     self_progress: Arc<Mutex<f32>>,
     self_checked: Instant,
+    self_check_failed: bool,
 
     /// Distance the page still has to glide, and when it last moved.
     scroll_left: f32,
@@ -404,7 +411,8 @@ pub struct App {
 impl App {
     pub fn new(ctx: egui::Context) -> Self {
         sys::install_fonts(&ctx);
-        let light = sys::windows_prefers_light();
+        let theme_choice = load_theme();
+        let light = theme_choice.unwrap_or_else(sys::windows_prefers_light);
         apply_theme(&ctx, light);
 
         let (tx, rx) = channel();
@@ -425,6 +433,8 @@ impl App {
             page: Page::Home,
             history: Vec::new(),
             light,
+            theme_choice,
+            self_check_failed: false,
             t: theme(light),
             query: String::new(),
             search_due: None,
@@ -970,6 +980,7 @@ impl App {
                     cache.insert(id.to_lowercase(), (tex, now));
                 }
                 Msg::SelfCheck(r) => {
+                    self.self_check_failed = r.is_err();
                     if self.self_update != SelfUpdate::Installing {
                         self.self_update = match r {
                             Ok(Some(rel)) => SelfUpdate::Available(rel),
@@ -1058,7 +1069,17 @@ impl App {
                 }
                 Action::RefreshInstalled => self.refresh_installed(),
                 Action::RefreshUpdates => self.refresh_updates(),
-                Action::ToggleTheme => self.set_light(!self.light),
+                Action::SetTheme(choice) => {
+                    self.theme_choice = choice;
+                    save_theme(choice);
+                    self.set_light(choice.unwrap_or_else(sys::windows_prefers_light));
+                }
+                Action::CheckSelf => self.check_self_update(),
+                Action::ClearLogos => {
+                    icons::clear_saved();
+                    self.icon_cache.borrow_mut().clear();
+                    self.set_status(format!("{}  Saved logos cleared", icon::CHECK), true);
+                }
                 Action::SetCategory(c) => {
                     self.category = c;
                     self.store_tab = false;
@@ -1179,6 +1200,7 @@ impl App {
                             Page::Updates => self.updates_page(ui, &mut actions),
                             Page::Search => self.search_page(ui, &mut actions),
                             Page::Detail(a) => self.detail(ui, &a, &mut actions),
+                            Page::Settings => self.settings(ui, &mut actions),
                         }
                         ui.add_space(32.0);
                     });
@@ -1303,14 +1325,77 @@ impl App {
             }
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            let label = if self.light { "Dark" } else { "Light" };
-            if rail_item(ui, &t, icon::THEME, label, false, 0) {
-                actions.push(Action::ToggleTheme);
+            if rail_item(ui, &t, icon::SETTINGS, "Settings", on(&Page::Settings), 0) {
+                actions.push(Action::Go(Page::Settings));
             }
         });
     }
 
     // ---------- pages ----------
+
+    fn settings(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let t = self.t;
+        ui.label(egui::RichText::new("Settings").font(semi(28.0)).color(t.text));
+        ui.add_space(20.0);
+
+        // Each setting is a card: icon, title and explanation, with its buttons at the right.
+        let card = |ui: &mut Ui, glyph: &str, title: &str, sub: &str, right_w: f32| -> Rect {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+            ui.painter().rect(r, CornerRadius::same(8), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
+            ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::CENTER_CENTER, glyph, reg(18.0), t.text);
+            let w = (r.width() - 64.0 - right_w - 36.0).max(80.0);
+            text_at(ui, pos2(r.left() + 64.0, r.center().y - 20.0), title, semi(14.5), t.text, w, 1);
+            text_at(ui, pos2(r.left() + 64.0, r.center().y + 2.0), sub, reg(12.5), t.faint, w, 1);
+            ui.add_space(6.0);
+            Rect::from_min_max(pos2(r.right() - 20.0 - right_w, r.center().y - 16.0), pos2(r.right() - 20.0, r.center().y + 16.0))
+        };
+        let heading = |ui: &mut Ui, text: &str| {
+            ui.label(egui::RichText::new(text).font(semi(15.0)).color(t.text));
+            ui.add_space(6.0);
+        };
+
+        heading(ui, "About");
+        let version = format!("Version {}", update::CURRENT);
+        let (sub, label, kind, act) = match &self.self_update {
+            SelfUpdate::Available(r) => {
+                (format!("{version}  ·  {} is out", r.version), format!("Update to {}", r.version), Kind::Accent, Action::UpdateSelf)
+            }
+            SelfUpdate::Checking => (version, "Checking…".into(), Kind::Disabled, Action::CheckSelf),
+            SelfUpdate::Installing => (format!("{version}  ·  updating"), "Downloading…".into(), Kind::Disabled, Action::CheckSelf),
+            SelfUpdate::UpToDate if self.self_check_failed => {
+                (format!("{version}  ·  couldn't check for updates"), "Try again".into(), Kind::Standard, Action::CheckSelf)
+            }
+            SelfUpdate::UpToDate => {
+                (format!("{version}  ·  up to date"), "Check for updates".into(), Kind::Standard, Action::CheckSelf)
+            }
+        };
+        let at = card(ui, icon::INFO, "Rustcrosoft Store", &sub, 150.0);
+        if btn(ui, at, "set-update", &label, kind, &t) {
+            actions.push(act);
+        }
+        let at = card(ui, icon::LINK, "Website and source code", "Release notes, downloads and the code on GitHub", 150.0);
+        if btn(ui, at, "set-github", "Open GitHub", Kind::Standard, &t) {
+            sys::open_url(&format!("https://github.com/{}", update::repo()));
+        }
+
+        ui.add_space(20.0);
+        heading(ui, "Appearance");
+        let at = card(ui, icon::THEME, "Theme", "Windows colors, or always light or dark", 270.0);
+        for (i, (label, choice)) in [("Windows", None), ("Light", Some(true)), ("Dark", Some(false))].into_iter().enumerate() {
+            let b = Rect::from_min_size(pos2(at.left() + i as f32 * 92.0, at.top()), vec2(86.0, 32.0));
+            let kind = if self.theme_choice == choice { Kind::Accent } else { Kind::Standard };
+            if btn(ui, b, ("set-theme", i), label, kind, &t) {
+                actions.push(Action::SetTheme(choice));
+            }
+        }
+
+        ui.add_space(20.0);
+        heading(ui, "Storage");
+        let at = card(ui, icon::DELETE, "Saved logos", "Kept on this PC so they load instantly. They download again when needed", 150.0);
+        if btn(ui, at, "set-logos", "Clear", Kind::Standard, &t) {
+            actions.push(Action::ClearLogos);
+        }
+    }
 
     fn home(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.hero(ui, actions);
@@ -2045,6 +2130,33 @@ impl App {
     }
 }
 
+fn settings_file() -> Option<std::path::PathBuf> {
+    winget::data_dir().map(|d| d.join("settings.txt"))
+}
+
+/// The saved theme: "theme=light", "theme=dark", or anything else for the Windows one.
+fn load_theme() -> Option<bool> {
+    let text = std::fs::read_to_string(settings_file()?).ok()?;
+    match text.lines().find_map(|l| l.strip_prefix("theme="))?.trim() {
+        "light" => Some(true),
+        "dark" => Some(false),
+        _ => None,
+    }
+}
+
+fn save_theme(choice: Option<bool>) {
+    let Some(file) = settings_file() else { return };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let word = match choice {
+        Some(true) => "light",
+        Some(false) => "dark",
+        None => "windows",
+    };
+    let _ = std::fs::write(file, format!("theme={word}\n"));
+}
+
 fn page_key(p: &Page) -> &'static str {
     match p {
         Page::Home => "home",
@@ -2053,6 +2165,7 @@ fn page_key(p: &Page) -> &'static str {
         Page::Updates => "updates",
         Page::Search => "search",
         Page::Detail(_) => "detail",
+        Page::Settings => "settings",
     }
 }
 
