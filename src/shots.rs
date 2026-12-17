@@ -306,4 +306,133 @@ mod tests {
         assert_eq!(app.query, "krita");
         assert_eq!(app.page, Page::Search);
     }
+
+    /// Saves frames while Home scrolls at 150% scaling, to look for drawing mistakes.
+    /// Set RC_SCROLL_DIR to the folder for the pictures.
+    #[test]
+    #[ignore]
+    fn live_scroll_pictures() {
+        let Ok(dir) = std::env::var("RC_SCROLL_DIR") else { return };
+        let (pw, ph, ppp) = (1770usize, 1140usize, 1.5f32);
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone());
+        app.stage_still = true;
+        app.featured = 0;
+        wait(&mut app, Duration::from_secs(60), |a| !a.all_loading && !a.loading_installed);
+        let mut r = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(false);
+        let mut buf = vec![[0u8, 0, 0, 255]; pw * ph];
+        for f in 0..64 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(pw as f32 / ppp, ph as f32 / ppp))),
+                focused: true,
+                ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            input.events.push(Event::PointerMoved(pos2(600.0, 400.0)));
+            if f >= 8 && f % 8 == 0 {
+                input.events.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -1.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                });
+            }
+            let out = ctx.run_ui(input, |ui| app.draw(ui));
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            buf.fill([0, 0, 0, 255]);
+            r.render(&mut BufferMutRef::new(&mut buf, pw, ph), &prims, &out.textures_delta, out.pixels_per_point);
+            std::thread::sleep(Duration::from_millis(14));
+            if f >= 7 && f % 4 == 3 {
+                write_png(&format!("{dir}/f{f:02}.png"), pw, ph, &buf);
+            }
+        }
+    }
+
+    /// Scrolls every page in several ways and prints any frame that moves the wrong way.
+    #[test]
+    #[ignore]
+    fn trace_scroll() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone());
+        wait(&mut app, Duration::from_secs(60), |a| !a.all_loading && !a.loading_installed);
+        let mut time = 0.0;
+        for page in [Page::Home, Page::Apps, Page::Library] {
+            for (name, unit, size, every, flick) in [
+                ("slow notches", egui::MouseWheelUnit::Line, 1.0, 30, 0),
+                ("fast notches", egui::MouseWheelUnit::Line, 1.0, 4, 0),
+                ("fine wheel", egui::MouseWheelUnit::Line, 0.125, 1, 0),
+                ("touchpad", egui::MouseWheelUnit::Point, 7.0, 1, 0),
+                ("stray tick back", egui::MouseWheelUnit::Line, 1.0, 5, 6),
+            ] {
+                for dir in [-1.0f32, 1.0] {
+                    app.go(page.clone());
+                    let mut last = 0.0f32;
+                    let (mut back, mut sent, mut total) = (Vec::new(), 0, 0.0f32);
+                    let mut start = 0.0;
+                    for f in 0..150 {
+                        time += 0.016;
+                        let mut input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 760.0))),
+                            focused: true,
+                            time: Some(time),
+                            ..Default::default()
+                        };
+                        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.5);
+                        input.events.push(Event::PointerMoved(pos2(600.0, 400.0)));
+                        if f >= 5 && f < 100 && f % every == 0 {
+                            sent += 1;
+                            let sign = if flick > 0 && sent % flick == 0 { -0.3 } else { 1.0 };
+                            input.events.push(Event::MouseWheel {
+                                unit, delta: egui::vec2(0.0, dir * size * sign),
+                                phase: egui::TouchPhase::Move, modifiers: Default::default(),
+                            });
+                        }
+                        let _ = ctx.run_ui(input, |ui| app.draw(ui));
+                        let now = app.scrolled.get();
+                        if f == 4 { start = now; }
+                        if f > 4 && (now - last) * -dir < -0.01 { back.push(format!("f{f}: {last:.1}->{now:.1}")); }
+                        last = now;
+                        total = now - start;
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                    assert!(back.is_empty(), "{name} on {:?}: {back:?}", crate::page_key(&page));
+                    println!("{:8} {name:16} dir {dir:+} start {start:6.1} moved {total:8.1} back {:?}", crate::page_key(&page), back);
+                }
+            }
+        }
+    }
+
+    /// Turning the wheel the other way for real still works.
+    #[test]
+    #[ignore]
+    fn trace_turn() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone());
+        app.stage_still = true;
+        wait(&mut app, Duration::from_secs(60), |a| !a.all_loading && !a.loading_installed);
+        let (mut time, mut top) = (0.0, 0.0f32);
+        for f in 0..90 {
+            time += 0.016;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 760.0))),
+                focused: true,
+                time: Some(time),
+                ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.5);
+            input.events.push(Event::PointerMoved(pos2(600.0, 400.0)));
+            if f >= 5 && f % 5 == 0 && f < 70 {
+                input.events.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, if f < 45 { -1.0 } else { 1.0 }),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run_ui(input, |ui| app.draw(ui));
+            top = top.max(app.scrolled.get());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(top > 400.0 && app.scrolled.get() < top - 300.0);
+    }
 }

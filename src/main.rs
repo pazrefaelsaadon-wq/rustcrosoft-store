@@ -427,6 +427,11 @@ pub struct App {
 
     /// Distance the page still has to glide, and when it last moved.
     scroll_left: f32,
+    /// The last real turn of the wheel: its direction and when.
+    wheel_last: (f32, f64),
+    /// A single tick against the direction of the scroll, kept until a second one
+    /// shows that it's meant.
+    wheel_stray: f32,
     scroll_at: Option<Instant>,
 
     was_focused: bool,
@@ -511,6 +516,8 @@ impl App {
             self_progress: Default::default(),
             self_checked: Instant::now(),
             scroll_left: 0.0,
+            wheel_last: (0.0, 0.0),
+            wheel_stray: 0.0,
             scroll_at: None,
             was_focused: true,
             title_color: None,
@@ -887,10 +894,15 @@ impl App {
         const NOTCH: f32 = 100.0;
         /// Seconds for the remaining distance to shrink to about a third.
         const GLIDE: f32 = 0.075;
+        /// Mouse wheels often send one tick the wrong way, mostly when they stop. Within
+        /// this many seconds of a tick the other way, one alone doesn't count.
+        const STRAY: f64 = 0.2;
         let now = Instant::now();
-        let added: f32 = ctx.input(|i| {
-            if i.modifiers.any() {
-                return 0.0; // Ctrl zooms, Shift scrolls sideways: leave those to egui
+        // Ctrl zooms, Shift scrolls sideways: leave those to egui.
+        let (time, plain) = ctx.input(|i| (i.time, !i.modifiers.any()));
+        let turned: f32 = ctx.input(|i| {
+            if !plain {
+                return 0.0;
             }
             i.events
                 .iter()
@@ -901,12 +913,30 @@ impl App {
                 })
                 .sum()
         });
+        let mut added = turned;
+        if turned != 0.0 {
+            let (dir, at) = self.wheel_last;
+            if turned * dir < 0.0 && time - at < STRAY && self.wheel_stray == 0.0 {
+                self.wheel_stray = turned;
+                added = 0.0;
+            } else {
+                if turned * self.wheel_stray > 0.0 {
+                    added += self.wheel_stray; // it was meant after all
+                }
+                self.wheel_stray = 0.0;
+                self.wheel_last = (turned.signum(), time);
+            }
+        }
         if added != 0.0 {
             // Turning the wheel the other way stops the glide at once.
             if added * self.scroll_left < 0.0 {
                 self.scroll_left = 0.0;
             }
             self.scroll_left += added;
+        }
+        if plain {
+            // Only this glide moves the page, not egui's own smoothing as well.
+            ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
         }
         if self.scroll_left == 0.0 {
             self.scroll_at = None;
@@ -1224,12 +1254,12 @@ impl App {
 
         self.turn_stage(focused);
         let full = ui.max_rect();
-        self.backdrop(ui, full);
-        self.header(ui, full.with_max_y(full.top() + look::HEAD_H), &mut actions);
-        let body = full.with_min_y(full.top() + look::HEAD_H);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+        let backdrop = ui.painter().add(egui::Shape::Noop);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
             let out = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(page_key(&self.page)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                // The page starts below the top bar, and scrolls away under it.
+                ui.add_space(look::HEAD_H);
                 let page = self.page.clone();
                 if page == Page::Home {
                     return self.home(ui, &mut actions);
@@ -1248,11 +1278,11 @@ impl App {
                     }
                 });
             });
-            let y = out.state.offset.y;
-            if self.scrolled.replace(y) != y {
-                ctx.request_repaint(); // the light behind moves along
-            }
+            self.scrolled.set(out.state.offset.y);
         });
+        let shapes = self.backdrop(ui, full);
+        ui.painter().set(backdrop, egui::Shape::Vec(shapes));
+        self.header(ui, full.with_max_y(full.top() + look::HEAD_H), &mut actions);
         self.menu(&ctx, full, &mut actions);
         self.toast(&ctx, full);
         self.uninstall_dialog(&ctx, &mut actions);

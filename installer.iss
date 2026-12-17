@@ -2,7 +2,7 @@
 ; Build: run build-setup.ps1 (or ISCC.exe installer.iss after cargo build --release)
 
 #define AppName "Rustcrosoft Store"
-#define AppVersion "0.4.3"
+#define AppVersion "0.4.4"
 #define AppExe "rustcrosoft-store.exe"
 
 [Setup]

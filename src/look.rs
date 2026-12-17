@@ -76,29 +76,29 @@ impl App {
 
     /// A soft round glow with its middle at `center`, reaching `radius`, cut to `rect`.
     fn glow(&self, p: &Painter, rect: Rect, corner: f32, center: Pos2, radius: egui::Vec2, color: Color32) {
+        p.add(self.glow_shape(rect, corner, center, radius, color));
+    }
+
+    fn glow_shape(&self, rect: Rect, corner: f32, center: Pos2, radius: egui::Vec2, color: Color32) -> egui::Shape {
         let tex = self.glow_tex.get_or_init(|| {
             // One pixel: the drawing engine makes glows itself (vendor/.../raster/glow.rs).
             let img = egui::ColorImage::filled([1, 1], Color32::WHITE);
             self.ctx.load_texture("glow", img, egui::TextureOptions::LINEAR)
         });
-        // Nothing is drawn outside the glow's reach.
         let reach = Rect::from_center_size(center, radius * 2.0);
-        if corner == 0.0 {
-            let rect = rect.intersect(reach);
-            if rect.is_positive() {
-                let uv = Rect::from_min_max(
-                    ((rect.min - reach.min) / reach.size()).to_pos2(),
-                    ((rect.max - reach.min) / reach.size()).to_pos2(),
-                );
-                p.image(tex.id(), rect, uv, color);
-            }
-            return;
+        // A plain glow is cut to its reach, so nothing is drawn where it can't be seen.
+        let rect = if corner == 0.0 { rect.intersect(reach) } else { rect };
+        if !rect.is_positive() {
+            return egui::Shape::Noop;
         }
         let uv = Rect::from_min_max(
             ((rect.min - reach.min) / reach.size()).to_pos2(),
             ((rect.max - reach.min) / reach.size()).to_pos2(),
         );
-        p.add(RectShape::filled(rect, CornerRadius::same(corner as u8), color).with_texture(tex.id(), uv));
+        if corner == 0.0 {
+            return egui::Shape::image(tex.id(), rect, uv, color);
+        }
+        RectShape::filled(rect, CornerRadius::same(corner as u8), color).with_texture(tex.id(), uv).into()
     }
 
     /// A colorful panel: deep shade of `c`, with a glow of `c` from one corner.
@@ -162,9 +162,9 @@ impl App {
     }
 
     /// The window's background, with a glow in the color of the app being shown.
-    pub(crate) fn backdrop(&self, ui: &Ui, full: Rect) {
-        let t = self.t;
-        ui.painter().rect_filled(full, CornerRadius::ZERO, t.layer);
+    /// Made after the page, when it's known how far that has scrolled, so both move as one.
+    pub(crate) fn backdrop(&self, ui: &Ui, full: Rect) -> Vec<egui::Shape> {
+        let mut shapes = vec![egui::Shape::rect_filled(full, CornerRadius::ZERO, self.t.layer)];
         let c = match &self.page {
             Page::Home => {
                 let pos = self.stage_at(ui.ctx());
@@ -173,21 +173,21 @@ impl App {
                 mix(at(i), at(i + 1.0), pos - i)
             }
             Page::Detail(a) => self.color_of(&a.id),
-            _ => return,
+            _ => return shapes,
         };
         // The light behind the logo, moving up and fading as the page scrolls.
         let gone = self.scrolled.get();
         let fade = (1.0 - gone / 420.0).clamp(0.0, 1.0);
         if fade == 0.0 {
-            return;
+            return shapes;
         }
         let (near, far) = if self.light { (0.55, 0.22) } else { (0.82, 0.26) };
-        let p = ui.painter();
         let w = full.width();
         let wide = pos2(full.left() + w * 0.35, full.top() - 40.0 - gone);
-        self.glow(p, full, 0.0, wide, vec2(w * 0.9, 480.0), c.gamma_multiply(far * fade));
+        shapes.push(self.glow_shape(full, 0.0, wide, vec2(w * 0.9, 480.0), c.gamma_multiply(far * fade)));
         let spot = logo_spot(full, gone);
-        self.glow(p, full, 0.0, spot, vec2((w * 0.44).min(760.0), 370.0), c.gamma_multiply(near * fade));
+        shapes.push(self.glow_shape(full, 0.0, spot, vec2((w * 0.44).min(760.0), 370.0), c.gamma_multiply(near * fade)));
+        shapes
     }
 
     // ---------- top menu ----------
@@ -196,6 +196,23 @@ impl App {
         let t = self.t;
         let m = side(full.width());
         let cy = full.center().y;
+        // The page scrolls away under the top bar and fades out there.
+        let veil = (self.scrolled.get() / 50.0).clamp(0.0, 1.0);
+        if veil > 0.0 {
+            let (solid, clear) = (t.layer.gamma_multiply(veil), Color32::TRANSPARENT);
+            let mut mesh = egui::Mesh::default();
+            for (y, color) in [(0.0, solid), (HEAD_H * 0.72, solid), (HEAD_H + 22.0, clear)] {
+                mesh.colored_vertex(pos2(full.left(), full.top() + y), color);
+                mesh.colored_vertex(pos2(full.right(), full.top() + y), color);
+            }
+            for i in [0, 2] {
+                mesh.add_triangle(i, i + 1, i + 2);
+                mesh.add_triangle(i + 2, i + 1, i + 3);
+            }
+            ui.painter().add(mesh);
+        }
+        // Clicks between its buttons don't reach what's behind.
+        ui.interact(full, ui.id().with("top bar"), Sense::click());
         let logo = Rect::from_center_size(pos2(full.left() + m + 16.0, cy), vec2(32.0, 32.0));
         self.logo(ui, logo);
 
@@ -352,6 +369,13 @@ impl App {
         let corner = CornerRadius::same((r.height() / 2.0) as u8);
         p.rect(r, corner, t.card_hover, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
         p.galley(r.center() - g.size() / 2.0, g, color);
+    }
+
+    /// Whether the pointer rests on something: not while the page glides by under it, and
+    /// not through the top bar.
+    fn pointing(&self, ui: &Ui, rect: Rect) -> bool {
+        let below = ui.ctx().pointer_latest_pos().is_some_and(|p| p.y > ui.ctx().content_rect().top() + HEAD_H);
+        self.scroll_left == 0.0 && below && ui.rect_contains_pointer(rect)
     }
 
     // ---------- home ----------
@@ -535,7 +559,7 @@ impl App {
     fn cover(&self, ui: &mut Ui, rect: Rect, a: &CatalogApp, actions: &mut Vec<Action>) {
         let t = self.t;
         let resp = ui.interact(rect, ui.id().with(("cover", a.id)), Sense::click());
-        let over = ui.rect_contains_pointer(rect);
+        let over = self.pointing(ui, rect);
         let grow = ui.ctx().animate_bool_with_time(resp.id, over, 0.12);
         let square = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
         let art = square.expand(grow * 4.0);
@@ -600,7 +624,7 @@ impl App {
                 continue;
             }
             let resp = ui.interact(r, ui.id().with(("small", a.id)), Sense::click());
-            let fill = if ui.rect_contains_pointer(r) { t.card_hover } else { t.card };
+            let fill = if self.pointing(ui, r) { t.card_hover } else { t.card };
             let line = if self.light { Stroke::new(1.0_f32, t.stroke) } else { Stroke::NONE };
             ui.painter().rect(r, CornerRadius::same(16), fill, line, StrokeKind::Inside);
             let tile = Rect::from_center_size(pos2(r.left() + 36.0, r.center().y), vec2(44.0, 44.0));
