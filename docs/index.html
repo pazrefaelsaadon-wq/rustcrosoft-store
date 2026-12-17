@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rustcrosoft Store: a tiny, fast app store for Windows</title>
+<meta name="description" content="Browse, install and update thousands of Windows apps. A 3 MB app built in Rust on top of winget.">
+<link rel="icon" href="favicon.ico">
+<style>
+  :root {
+    --bg: #17171c; --layer: #1f1f26; --card: #26262f; --stroke: #34343f;
+    --text: #f3f3f6; --weak: #b4b4c0; --faint: #84849a;
+    --accent: #7c83fd; --accent-2: #4338ca;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.55 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  header { padding: 20px 0; }
+  header .wrap { display: flex; align-items: center; gap: 12px; }
+  header img { width: 32px; height: 32px; }
+  header b { font-weight: 600; font-size: 17px; }
+  header nav { margin-left: auto; display: flex; gap: 22px; font-size: 15px; }
+  header nav a { color: var(--weak); text-decoration: none; }
+  header nav a:hover { color: var(--text); }
+
+  .hero { text-align: center; padding: 64px 0 40px; }
+  .hero img.logo { width: 112px; height: 112px; filter: drop-shadow(0 18px 40px rgba(99, 102, 241, .35)); }
+  h1 { font-size: clamp(38px, 6vw, 60px); line-height: 1.08; margin: 26px 0 14px; letter-spacing: -0.02em; font-weight: 700; }
+  .hero p.lead { font-size: 19px; color: var(--weak); max-width: 620px; margin: 0 auto 34px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 10px; padding: 14px 26px; border-radius: 8px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff;
+    font-weight: 600; font-size: 17px; text-decoration: none;
+    box-shadow: 0 10px 30px rgba(79, 70, 229, .35); transition: transform .15s, box-shadow .15s;
+  }
+  .btn:hover { transform: translateY(-1px); box-shadow: 0 14px 36px rgba(79, 70, 229, .45); }
+  .btn svg { width: 20px; height: 20px; }
+  .meta { margin-top: 14px; font-size: 14px; color: var(--faint); }
+
+  .shot { margin: 40px auto 0; max-width: 1000px; border-radius: 12px; overflow: hidden;
+          border: 1px solid var(--stroke); box-shadow: 0 30px 80px rgba(0, 0, 0, .5); }
+  .shot img { display: block; width: 100%; height: auto; }
+
+  section { padding: 72px 0 0; }
+  h2 { font-size: 30px; margin: 0 0 26px; letter-spacing: -0.01em; }
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .f { background: var(--layer); border: 1px solid var(--stroke); border-radius: 10px; padding: 22px; }
+  .f h3 { margin: 0 0 6px; font-size: 17px; }
+  .f p { margin: 0; color: var(--weak); font-size: 15px; }
+  .f .ic { font-size: 22px; margin-bottom: 10px; }
+
+  .gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .gallery img { width: 100%; border-radius: 8px; border: 1px solid var(--stroke); display: block; }
+
+  .steps { counter-reset: s; display: grid; gap: 12px; padding: 0; margin: 0; list-style: none; }
+  .steps li { counter-increment: s; background: var(--layer); border: 1px solid var(--stroke); border-radius: 10px;
+              padding: 16px 18px 16px 58px; position: relative; color: var(--weak); }
+  .steps li::before { content: counter(s); position: absolute; left: 18px; top: 15px; width: 26px; height: 26px;
+              border-radius: 50%; background: var(--card); color: var(--text); font-weight: 600; font-size: 14px;
+              display: grid; place-items: center; }
+  .steps b { color: var(--text); }
+
+  footer { margin-top: 80px; padding: 30px 0 40px; border-top: 1px solid var(--stroke); color: var(--faint); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: space-between; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <img src="img/logo.png" alt="">
+    <b>Rustcrosoft Store</b>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a id="gh" href="#">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="hero">
+    <img class="logo" src="img/logo.png" alt="Rustcrosoft Store logo">
+    <h1>A tiny, fast app store<br>for Windows</h1>
+    <p class="lead">Browse, install and update thousands of apps in one place. Built in Rust: it opens in half a second and uses a fraction of the memory.</p>
+    <a class="btn dl" href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12M6 11l6 6 6-6M5 20h14"/></svg>
+      Download for Windows
+    </a>
+    <div class="meta"><span id="ver">Latest version</span> · Windows 10 and 11 · 3 MB · Free</div>
+    <div class="shot"><img src="img/1-home-dark.png" alt="Rustcrosoft Store home page" width="1180" height="760"></div>
+  </div>
+
+  <section id="features">
+    <h2>Why Rustcrosoft</h2>
+    <div class="features">
+      <div class="f"><div class="ic">⚡</div><h3>Fast</h3><p>Opens in about half a second. Search shows results as you type, across 16,000+ apps.</p></div>
+      <div class="f"><div class="ic">🪶</div><h3>Light</h3><p>A 3 MB download using around 60 MB of memory, and even less in the background.</p></div>
+      <div class="f"><div class="ic">📦</div><h3>Thousands of apps</h3><p>The whole winget catalog plus Microsoft Store apps, with real app icons.</p></div>
+      <div class="f"><div class="ic">🔄</div><h3>One-click updates</h3><p>See which of your apps are out of date and update them all at once.</p></div>
+      <div class="f"><div class="ic">📊</div><h3>Progress you can see</h3><p>Every download shows a progress bar, and the store updates itself too.</p></div>
+      <div class="f"><div class="ic">🎨</div><h3>Feels like Windows 11</h3><p>Light and dark mode, in your own Windows accent color.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>A look inside</h2>
+    <div class="gallery">
+      <img src="img/2-apps-store.png" alt="Microsoft Store apps list" loading="lazy">
+      <img src="img/6-app-page.png" alt="An app's page" loading="lazy">
+      <img src="img/2-apps-gaming.png" alt="Gaming apps" loading="lazy">
+      <img src="img/7-home-light.png" alt="Home page in light mode" loading="lazy">
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <ol class="steps">
+      <li><b><a class="dl" href="#">Download Rustcrosoft-Store-Setup.exe</a></b> and open it.</li>
+      <li>If Windows shows <b>"Windows protected your PC"</b>, click <b>More info</b>, then <b>Run anyway</b>. This appears because the app is new and not code-signed.</li>
+      <li>Click through the setup. No admin rights are needed. When a new version comes out, the <b>Update</b> button in the app's title bar turns on.</li>
+    </ol>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Rustcrosoft Store is an independent project, not made by or affiliated with Microsoft. It installs apps using Windows' own winget.</span>
+    <span>App names and icons belong to their owners.</span>
+  </div>
+</footer>
+
+<script>
+  // Works on any https://OWNER.github.io/REPO/ address: link to that repo's newest release.
+  const owner = location.hostname.endsWith('.github.io') ? location.hostname.split('.')[0] : '';
+  const repo = location.pathname.split('/')[1] || 'rustcrosoft-store';
+  if (owner) {
+    const base = `https://github.com/${owner}/${repo}`;
+    document.querySelectorAll('a.dl').forEach(a => a.href = `${base}/releases/latest/download/Rustcrosoft-Store-Setup.exe`);
+    document.getElementById('gh').href = base;
+    fetch(`https://api.github.com/repos/${owner}/${repo}/releases/latest`)
+      .then(r => r.ok ? r.json() : null)
+      .then(j => { if (j && j.tag_name) document.getElementById('ver').textContent = 'Version ' + j.tag_name.replace(/^v/, ''); })
+      .catch(() => {});
+  }
+</script>
+</body>
+</html>

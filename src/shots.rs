@@ -1,0 +1,215 @@
+//! `rustcrosoft-store.exe --screenshots <folder>` draws each page off-screen and saves PNGs.
+//! Used to make preview pictures; works because the renderer runs on the CPU.
+
+use crate::{App, AppRef, Page};
+use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+use std::time::{Duration, Instant};
+
+const W: usize = 1180;
+const H: usize = 760;
+
+pub fn run(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let ctx = egui::Context::default();
+    let mut app = App::new(ctx.clone());
+    let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+    let mut buf = vec![[0u8, 0, 0, 255]; W * H];
+
+    // Let the real installed / updates lists arrive.
+    wait(&mut app, Duration::from_secs(240), |a| {
+        !a.loading_installed && !a.loading_updates && !a.all_loading && !a.store_loading
+    });
+
+    let mut shot = |app: &mut App, name: &str| {
+        for _ in 0..4 {
+            frame(&ctx, app, &mut renderer, &mut buf);
+        }
+        // Let the icons of the apps on screen arrive.
+        let start = Instant::now();
+        while app.icons_busy() && start.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(200));
+            frame(&ctx, app, &mut renderer, &mut buf);
+        }
+        for _ in 0..2 {
+            frame(&ctx, app, &mut renderer, &mut buf);
+        }
+        write_png(&format!("{dir}\\{name}.png"), W, H, &buf);
+    };
+
+    app.set_light(false);
+    shot(&mut app, "1-home-dark");
+
+    app.go(Page::Apps);
+    shot(&mut app, "2-apps-store");
+
+    app.store_tab = false;
+    app.category = Some(crate::catalog::Category::Games);
+    app.go(Page::Apps);
+    shot(&mut app, "2-apps-gaming");
+
+    app.category = None;
+    shot(&mut app, "2-apps-all");
+
+    app.go(Page::Library);
+    shot(&mut app, "3-library");
+
+    app.go(Page::Updates);
+    shot(&mut app, "4-updates");
+
+    app.query = "discord".into();
+    app.search_now();
+    wait(&mut app, Duration::from_secs(60), |a| a.search_pending == 0);
+    shot(&mut app, "5-search");
+
+    let obs = AppRef {
+        id: "OBSProject.OBSStudio".into(),
+        name: "OBS Studio".into(),
+        publisher: "OBS Project".into(),
+        source: "winget".into(),
+    };
+    app.go(Page::Detail(obs));
+    wait(&mut app, Duration::from_secs(30), |a| !a.details_loading_any());
+    shot(&mut app, "6-app-page");
+
+    app.query.clear();
+    app.go(Page::Home);
+    app.set_light(true);
+    shot(&mut app, "7-home-light");
+}
+
+/// `--bench`: scrolls the Home and All apps pages at 150% scaling and prints frame times.
+pub fn bench() -> String {
+    let (pw, ph, ppp) = (1770usize, 1080usize, 1.5f32);
+    let ctx = egui::Context::default();
+    let mut app = App::new(ctx.clone());
+    wait(&mut app, Duration::from_secs(60), |a| !a.all_loading && !a.loading_installed);
+    let mut r = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+    let mut buf = vec![[0u8, 0, 0, 255]; pw * ph];
+    let mut report = String::new();
+    for page in [Page::Home, Page::Apps] {
+        app.go(page.clone());
+        let (mut ui_ms, mut px_ms) = (Vec::new(), Vec::new());
+        for f in 0..90 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(pw as f32 / ppp, ph as f32 / ppp))),
+                focused: true,
+                ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            input.events.push(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
+            if f >= 10 {
+                // Scroll down, then back up.
+                let dy = if f < 50 { -60.0 } else { 60.0 };
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                });
+            }
+            let t0 = Instant::now();
+            let out = ctx.run_ui(input, |ui| app.draw(ui));
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let t1 = Instant::now();
+            let mut target = BufferMutRef::new(&mut buf, pw, ph);
+            r.render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
+            let t2 = Instant::now();
+            if f >= 10 {
+                ui_ms.push((t1 - t0).as_secs_f64() * 1000.0);
+                px_ms.push((t2 - t1).as_secs_f64() * 1000.0);
+            }
+        }
+        let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
+        report.push_str(&format!(
+            "{:?}: layout {:.1} ms avg / {:.1} max, pixels {:.1} ms avg / {:.1} max\n",
+            crate::page_key(&page),
+            avg(&ui_ms),
+            max(&ui_ms),
+            avg(&px_ms),
+            max(&px_ms)
+        ));
+    }
+    report
+}
+
+fn wait(app: &mut App, max: Duration, done: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    loop {
+        app.handle_messages();
+        if done(app) || start.elapsed() > max {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn frame(ctx: &egui::Context, app: &mut App, r: &mut EguiSoftwareRender, buf: &mut [[u8; 4]]) {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(W as f32, H as f32))),
+        focused: true,
+        ..Default::default()
+    };
+    let out = ctx.run_ui(input, |ui| app.draw(ui));
+    let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+    for px in buf.iter_mut() {
+        *px = [0, 0, 0, 255];
+    }
+    let mut target = BufferMutRef::new(buf, W, H);
+    r.render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
+}
+
+// ---------- minimal PNG writer (uncompressed deflate) ----------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn write_png(path: &str, w: usize, h: usize, px: &[[u8; 4]]) {
+    let mut raw = Vec::with_capacity((w * 4 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        for p in &px[y * w..(y + 1) * w] {
+            raw.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        z.push((i + 1 == chunks.len()) as u8);
+        let len = c.len() as u16;
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&crc32(&body).to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    let _ = std::fs::write(path, png);
+}

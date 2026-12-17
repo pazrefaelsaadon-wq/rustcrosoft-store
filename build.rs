@@ -1,0 +1,34 @@
+// Bakes every assets/icons/<package id>.png into the exe, so icons load instantly and offline.
+use std::{env, fs, path::Path};
+
+fn main() {
+    println!("cargo:rerun-if-changed=assets/icons");
+    let dir = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets").join("icons");
+    let mut files: Vec<_> = fs::read_dir(&dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "png"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut out = String::from("pub static ICONS: &[(&str, &[u8])] = &[\n");
+    for p in files {
+        let id = p.file_stem().unwrap().to_string_lossy().to_string();
+        out.push_str(&format!("    ({:?}, include_bytes!({:?})),\n", id, p.display().to_string()));
+    }
+    out.push_str("];\n");
+    let out_dir = env::var("OUT_DIR").unwrap();
+    fs::write(Path::new(&out_dir).join("icons.rs"), out).unwrap();
+
+    // The logo as the exe's icon (taskbar, Start menu, desktop shortcut).
+    println!("cargo:rerun-if-changed=assets/app.ico");
+    let ico = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets").join("app.ico");
+    if ico.exists() && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let rc = Path::new(&out_dir).join("app.rc");
+        let path = ico.display().to_string().replace('\\', "\\\\");
+        fs::write(&rc, format!("1 ICON \"{path}\"\n")).unwrap();
+        embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().unwrap();
+    }
+}
