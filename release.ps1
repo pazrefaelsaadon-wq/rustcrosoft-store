@@ -48,7 +48,7 @@ if (-not (Test-Path $notesFile)) {
 
 # 4. Save the code and publish the release (GitHub adds the source code zip itself).
 git add -A
-git commit -m "Rustcrosoft Store $Version" | Out-Null
+git commit -m "Rustcrosoft Store $Version" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" | Out-Null
 git tag "v$Version"
 git push origin HEAD --tags
 gh release create "v$Version" $setup $portable $latest --repo $repo --title "Rustcrosoft Store $Version" --notes-file $notesFile --latest

@@ -12,7 +12,7 @@ pub fn run(dir: &str) {
     let _ = std::fs::create_dir_all(dir);
     let ctx = egui::Context::default();
     let mut app = App::new(ctx.clone());
-    let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+    let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(false);
     let mut buf = vec![[0u8, 0, 0, 255]; W * H];
 
     // Let the real installed / updates lists arrive.
@@ -50,6 +50,30 @@ pub fn run(dir: &str) {
     app.category = None;
     shot(&mut app, "2-apps-all");
 
+    // Installs in progress, as they look in a list, on a card and on the banner.
+    use crate::{jobs::{Job, Stage}, winget::Verb};
+    let paused = Job::still(Verb::Install, Stage::Downloading { done: 48_200_000, total: Some(114_000_000) });
+    paused.toggle_pause();
+    let ids: Vec<String> = app.all.iter().take(5).map(|e| e.id.to_lowercase()).collect();
+    let jobs = [
+        Job::still(Verb::Install, Stage::Downloading { done: 63_400_000, total: Some(98_700_000) }),
+        paused,
+        Job::still(Verb::Install, Stage::Waiting),
+        Job::still(Verb::Upgrade, Stage::Installing),
+        Job::still(Verb::Install, Stage::Store(0.37)),
+    ];
+    for (id, job) in ids.iter().zip(jobs) {
+        app.busy.insert(id.clone(), std::sync::Arc::new(job));
+    }
+    shot(&mut app, "2-installing-list");
+    for a in crate::catalog::CATALOG {
+        let stage = Stage::Downloading { done: 63_400_000, total: Some(98_700_000) };
+        app.busy.insert(a.id.to_lowercase(), std::sync::Arc::new(Job::still(Verb::Install, stage)));
+    }
+    app.go(Page::Home);
+    shot(&mut app, "2-installing-home");
+    app.busy.clear();
+
     app.go(Page::Library);
     shot(&mut app, "3-library");
 
@@ -83,13 +107,14 @@ pub fn bench() -> String {
     let ctx = egui::Context::default();
     let mut app = App::new(ctx.clone());
     wait(&mut app, Duration::from_secs(60), |a| !a.all_loading && !a.loading_installed);
-    let mut r = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+    let mut r = EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false);
     let mut buf = vec![[0u8, 0, 0, 255]; pw * ph];
     let mut report = String::new();
     for page in [Page::Home, Page::Apps] {
         app.go(page.clone());
         let (mut ui_ms, mut px_ms) = (Vec::new(), Vec::new());
-        for f in 0..90 {
+        let (mut before, mut moved) = (Vec::new(), 0);
+        for f in 0..130 {
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(pw as f32 / ppp, ph as f32 / ppp))),
                 focused: true,
@@ -97,11 +122,11 @@ pub fn bench() -> String {
             };
             input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
             input.events.push(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
-            if f >= 10 {
-                // Scroll down, then back up.
-                let dy = if f < 50 { -60.0 } else { 60.0 };
+            // A notch of the wheel every 8 frames: down, then back up.
+            if f >= 10 && f % 8 == 0 {
+                let dy = if f < 70 { -1.0 } else { 1.0 };
                 input.events.push(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
+                    unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, dy),
                     phase: egui::TouchPhase::Move,
                     modifiers: Default::default(),
@@ -112,8 +137,13 @@ pub fn bench() -> String {
             let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
             let t1 = Instant::now();
             let mut target = BufferMutRef::new(&mut buf, pw, ph);
+            target.data.fill([0; 4]);
             r.render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
             let t2 = Instant::now();
+            moved += (f >= 10 && before != buf) as usize;
+            before.clone_from(&buf);
+            // Like the real window, about 60 frames a second.
+            std::thread::sleep(Duration::from_millis(16).saturating_sub(t2 - t0));
             if f >= 10 {
                 ui_ms.push((t1 - t0).as_secs_f64() * 1000.0);
                 px_ms.push((t2 - t1).as_secs_f64() * 1000.0);
@@ -122,7 +152,7 @@ pub fn bench() -> String {
         let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
         let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
         report.push_str(&format!(
-            "{:?}: layout {:.1} ms avg / {:.1} max, pixels {:.1} ms avg / {:.1} max\n",
+            "{:?}: {moved} of 120 frames moved, layout {:.1} ms avg / {:.1} max, pixels {:.1} ms avg / {:.1} max\n",
             crate::page_key(&page),
             avg(&ui_ms),
             max(&ui_ms),

@@ -1,6 +1,6 @@
 [package]
 name = "rustcrosoft-store"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "A tiny, fast app store for Windows, built on winget"
 
@@ -9,9 +9,12 @@ description = "A tiny, fast app store for Windows, built on winget"
 egui = { version = "0.34", default-features = false }
 # Draws the window on the CPU, so no 70 MB GPU driver gets loaded.
 # "rayon" spreads the drawing over all CPU cores, for smooth scrolling.
-egui_software_backend = { version = "0.0.3", features = ["rayon"] }
+egui_software_backend = { path = "vendor/egui_software_backend", features = ["rayon"] }
 # Decodes the built-in app icons.
 png = "0.17"
+# The Microsoft Store's download queue: progress, pause and cancel for Store apps.
+# (0.54 is the newest version we found that still has this part of Windows.)
+windows = { version = "0.54", features = ["ApplicationModel_Store_Preview_InstallControl", "Foundation_Collections"] }
 
 [build-dependencies]
 # Puts the logo into the exe as its icon.

@@ -4,8 +4,11 @@
 
 mod catalog;
 mod icons;
+mod jobs;
 mod shots;
+mod store;
 mod sys;
+mod term;
 mod update;
 mod web;
 mod winget;
@@ -22,7 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use sys::icon;
-use winget::{Package, Verb, ALL_ID};
+use jobs::{Job, Outcome, Stage};
+use winget::{Package, Verb};
 
 const CARD_W: f32 = 170.0;
 const CARD_H: f32 = 196.0;
@@ -275,7 +279,7 @@ enum Msg {
     Installed(Result<Vec<Package>, String>),
     Updates(Result<Vec<Package>, String>),
     Details { id: String, result: Result<Vec<(String, String)>, String> },
-    ActionDone { id: String, verb: Verb, ok: bool, text: String },
+    ActionDone { id: String, name: String, verb: Verb, outcome: Outcome },
     /// The full catalog; `more` is true when a fresher copy is still on its way.
     All { result: Result<Vec<winget::Entry>, String>, more: bool },
     /// Microsoft Store apps found so far; done once every search has finished.
@@ -310,6 +314,10 @@ enum Action {
     Back,
     Run(Verb, Package),
     AskUninstall(Package),
+    UpdateAll,
+    /// Pause or resume a download, by app id.
+    Pause(String),
+    Cancel(String),
     RefreshInstalled,
     RefreshUpdates,
     ToggleTheme,
@@ -348,7 +356,8 @@ pub struct App {
     details: HashMap<String, Result<Vec<(String, String)>, String>>,
     details_loading: HashSet<String>,
 
-    busy: HashMap<String, Verb>,
+    /// Installs, updates and uninstalls going on now, by lowercase app id.
+    busy: HashMap<String, Arc<Job>>,
     status: String,
     status_ok: bool,
     status_at: Option<Instant>,
@@ -375,12 +384,15 @@ pub struct App {
     icon_want: std::cell::RefCell<Vec<String>>,
     icon_jobs: Arc<Mutex<IconJobs>>,
 
-    /// Download progress per app being installed (Some: downloading; None: installing).
-    progress: Arc<Mutex<HashMap<String, Option<f32>>>>,
-
     self_update: SelfUpdate,
     self_progress: Arc<Mutex<f32>>,
     self_checked: Instant,
+
+    /// Distance the page still has to glide, and when it last moved.
+    scroll_left: f32,
+    scroll_at: Option<Instant>,
+    /// Icons already on disk (file names), which load fast enough to show mid-scroll.
+    icons_saved: HashSet<String>,
 
     was_focused: bool,
     trim_due: Option<Instant>,
@@ -393,6 +405,7 @@ impl App {
         apply_theme(&ctx, light);
 
         let (tx, rx) = channel();
+        jobs::clean_leftovers();
         // Show what we knew last time immediately, then refresh in the background.
         let (installed, updates) = winget::load_cache();
         let featured = (std::time::SystemTime::now()
@@ -443,10 +456,12 @@ impl App {
             icon_cache: Default::default(),
             icon_want: Default::default(),
             icon_jobs: Default::default(),
-            progress: Default::default(),
             self_update: SelfUpdate::UpToDate,
             self_progress: Default::default(),
             self_checked: Instant::now(),
+            scroll_left: 0.0,
+            scroll_at: None,
+            icons_saved: icons::saved(),
             was_focused: true,
             trim_due: None,
         };
@@ -494,7 +509,12 @@ impl App {
         let want = std::mem::take(&mut *self.icon_want.borrow_mut());
         let mut j = self.icon_jobs.lock().unwrap();
         let mut seen = HashSet::new();
-        let queue: Vec<String> = want.into_iter().filter(|id| !j.working.contains(id) && seen.insert(id.clone())).collect();
+        let queue: Vec<String> = want
+            .into_iter()
+            // While scrolling only load saved icons; looking up new ones waits for a rest.
+            .filter(|id| !self.scrolling() || self.icons_saved.contains(&icons::file_stem(id)))
+            .filter(|id| !j.working.contains(id) && seen.insert(id.clone()))
+            .collect();
         j.queue = queue;
     }
 
@@ -598,7 +618,7 @@ impl App {
                     Some(t)
                 }
                 None => {
-                    if !id.is_empty() && id != ALL_ID && !id.contains('\\') {
+                    if !id.is_empty() && !id.contains('\\') {
                         self.icon_want.borrow_mut().push(id.to_string());
                     }
                     None
@@ -751,33 +771,66 @@ impl App {
         if self.busy.contains_key(&key) {
             return;
         }
-        self.busy.insert(key, verb);
-        let name = if pkg.id == ALL_ID { "all apps".to_string() } else { pkg.name.clone() };
-        self.set_status(format!("{} {}…", verb.doing(), name), true);
-        let (prog, ctx) = (self.progress.clone(), self.ctx.clone());
+        let job = Arc::new(Job::new(verb));
+        self.busy.insert(key, job.clone());
+        self.set_status(format!("{} {}…", verb.doing(), pkg.name), true);
+        let ctx = self.ctx.clone();
         self.spawn(move || {
-            let key = pkg.id.to_lowercase();
-            let (ok, text) = winget::act(verb, &pkg, &|p| {
-                prog.lock().unwrap().insert(key.clone(), p);
-                ctx.request_repaint();
-            });
-            prog.lock().unwrap().remove(&key);
-            Msg::ActionDone { id: pkg.id, verb, ok, text }
+            let outcome = job.run(&pkg, &|| ctx.request_repaint());
+            Msg::ActionDone { id: pkg.id, name: pkg.name, verb, outcome }
         });
     }
 
-    /// Download progress of an install or update (None: not downloading right now).
-    fn progress_of(&self, id: &str) -> Option<f32> {
-        self.progress.lock().unwrap().get(&id.to_lowercase()).copied().flatten()
+    fn scrolling(&self) -> bool {
+        self.scroll_at.is_some()
+    }
+
+    /// Turns each notch of the mouse wheel into a short glide. Returns while the page
+    /// still moves, so the next frame is asked for.
+    fn smooth_scroll(&mut self, ctx: &egui::Context) {
+        const NOTCH: f32 = 100.0;
+        /// Seconds for the remaining distance to shrink to about a third.
+        const GLIDE: f32 = 0.075;
+        let now = Instant::now();
+        let added: f32 = ctx.input(|i| {
+            if i.modifiers.any() {
+                return 0.0; // Ctrl zooms, Shift scrolls sideways: leave those to egui
+            }
+            i.events
+                .iter()
+                .map(|e| match e {
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => delta.y * NOTCH,
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y,
+                    _ => 0.0,
+                })
+                .sum()
+        });
+        if added != 0.0 {
+            // Turning the wheel the other way stops the glide at once.
+            if added * self.scroll_left < 0.0 {
+                self.scroll_left = 0.0;
+            }
+            self.scroll_left += added;
+        }
+        if self.scroll_left == 0.0 {
+            self.scroll_at = None;
+            return;
+        }
+        let dt = self.scroll_at.map_or(1.0 / 60.0, |at| (now - at).as_secs_f32().min(0.05));
+        self.scroll_at = Some(now);
+        let mut step = self.scroll_left * (1.0 - (-dt / GLIDE).exp());
+        if self.scroll_left.abs() < 0.5 {
+            step = self.scroll_left;
+        }
+        self.scroll_left -= step;
+        ctx.input_mut(|i| i.smooth_scroll_delta = vec2(i.smooth_scroll_delta.x, step));
+        ctx.request_repaint();
     }
 
     fn state_for(&self, id: &str) -> BtnState {
         let key = id.to_lowercase();
-        if let Some(v) = self.busy.get(&key) {
-            return BtnState::Busy(*v);
-        }
-        if self.busy.contains_key(ALL_ID) && self.update_ids.contains(&key) {
-            return BtnState::Busy(Verb::Upgrade);
+        if let Some(job) = self.busy.get(&key) {
+            return BtnState::Busy(job.verb);
         }
         if self.update_ids.contains(&key) {
             BtnState::Update
@@ -859,6 +912,7 @@ impl App {
                     }
                 }
                 Msg::Icon { id, png } => {
+                    self.icons_saved.insert(icons::file_stem(&id));
                     let mut cache = self.icon_cache.borrow_mut();
                     if cache.len() > 600 {
                         cache.clear(); // keeps memory bounded; icons reload from disk quickly
@@ -886,31 +940,40 @@ impl App {
                     self.details_loading.remove(&key);
                     self.details.insert(key, result);
                 }
-                Msg::ActionDone { id, verb, ok, text } => {
+                Msg::ActionDone { id, name, verb, outcome } => {
                     let key = id.to_lowercase();
                     self.busy.remove(&key);
-                    if ok {
-                        match verb {
-                            Verb::Install => {
-                                self.installed_ids.insert(key);
-                            }
-                            Verb::Uninstall => {
-                                self.installed_ids.remove(&key);
-                                self.update_ids.remove(&key);
-                                self.installed.retain(|p| !p.id.eq_ignore_ascii_case(&id));
-                            }
-                            Verb::Upgrade if id == ALL_ID => self.update_ids.clear(),
-                            Verb::Upgrade => {
-                                self.update_ids.remove(&key);
-                            }
+                    match outcome {
+                        Outcome::Done => {
+                            let word = match verb {
+                                Verb::Install => {
+                                    self.installed_ids.insert(key);
+                                    "installed"
+                                }
+                                Verb::Uninstall => {
+                                    self.installed_ids.remove(&key);
+                                    self.update_ids.remove(&key);
+                                    self.installed.retain(|p| !p.id.eq_ignore_ascii_case(&id));
+                                    "removed"
+                                }
+                                Verb::Upgrade => {
+                                    self.update_ids.remove(&key);
+                                    "updated"
+                                }
+                            };
+                            self.set_status(format!("{}  {name} {word}", icon::CHECK), true);
                         }
-                        self.set_status(format!("{}  {}", icon::CHECK, if text.is_empty() { "Done".into() } else { text }), true);
-                    } else {
-                        let t = if text.is_empty() { "Something went wrong.".into() } else { text };
-                        self.set_status(format!("{}  {t}", icon::WARNING), false);
+                        Outcome::Cancelled => self.set_status(format!("{name} cancelled"), true),
+                        Outcome::Failed(text) => {
+                            let t = if text.is_empty() { "Something went wrong.".into() } else { text };
+                            self.set_status(format!("{}  {name}: {t}", icon::WARNING), false);
+                        }
                     }
-                    self.refresh_installed();
-                    self.refresh_updates();
+                    // With more still to do, the lists are read once at the end.
+                    if self.busy.is_empty() {
+                        self.refresh_installed();
+                        self.refresh_updates();
+                    }
                 }
             }
         }
@@ -929,6 +992,23 @@ impl App {
                 Action::Back => self.back(),
                 Action::Run(v, p) => self.start(v, p),
                 Action::AskUninstall(p) => self.confirm_uninstall = Some(p),
+                Action::UpdateAll => {
+                    for p in self.updates.clone() {
+                        if self.state_for(&p.id) == BtnState::Update {
+                            self.start(Verb::Upgrade, p);
+                        }
+                    }
+                }
+                Action::Pause(id) => {
+                    if let Some(job) = self.busy.get(&id.to_lowercase()) {
+                        job.toggle_pause();
+                    }
+                }
+                Action::Cancel(id) => {
+                    if let Some(job) = self.busy.get(&id.to_lowercase()) {
+                        job.cancel();
+                    }
+                }
                 Action::RefreshInstalled => self.refresh_installed(),
                 Action::RefreshUpdates => self.refresh_updates(),
                 Action::ToggleTheme => self.set_light(!self.light),
@@ -952,7 +1032,10 @@ impl App {
                             ctx.request_repaint();
                         }) {
                             // The setup is running; close so it can replace this exe.
-                            Ok(()) => std::process::exit(0),
+                            Ok(()) => {
+                                jobs::finish();
+                                std::process::exit(0)
+                            }
                             Err(e) => Msg::SelfUpdateFailed(e),
                         });
                     }
@@ -966,6 +1049,7 @@ impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
         self.handle_messages();
         let ctx = ui.ctx().clone();
+        self.smooth_scroll(&ctx);
         let now = Instant::now();
 
         // Search as you type, after a short pause.
@@ -1267,13 +1351,14 @@ impl App {
             BtnState::Installed => {
                 hero_btn(ui, b1, ("hero-inst", app.id), &format!("{}  Installed", icon::CHECK), false);
             }
-            BtnState::Busy(v) => {
-                ui.painter().rect_filled(b1, CornerRadius::same(5), Color32::from_white_alpha(40));
-                spinner_at(ui, pos2(b1.left() + 20.0, b1.center().y), 14.0, white);
-                ui.painter().text(pos2(b1.left() + 34.0, b1.center().y), Align2::LEFT_CENTER, busy_word(v), reg(13.0), white);
+            BtnState::Busy(_) => {
+                let area = Rect::from_min_size(b1.min, vec2(258.0, 36.0));
+                // The banner is dark in both themes.
+                let dark = T { weak: white, link: white, divider: Color32::from_white_alpha(60), ..theme(false) };
+                used |= self.busy_ui(ui, area, app.id, &dark, actions);
             }
         }
-        if hero_btn(ui, b2, ("hero-more", app.id), "Details", false) {
+        if !self.busy.contains_key(&app.id.to_lowercase()) && hero_btn(ui, b2, ("hero-more", app.id), "Details", false) {
             actions.push(Action::Open(AppRef::from_catalog(app)));
             used = true;
         }
@@ -1369,9 +1454,7 @@ impl App {
             let sub = if e.version.is_empty() { e.id.to_string() } else { format!("{}   ·   {}", e.version, e.id) };
             let (resp, right) = self.row(ui, i, &e.name, &e.id, &sub);
             let b = Rect::from_min_size(pos2(right.right() - 108.0, right.center().y - 16.0), vec2(108.0, 32.0));
-            if let Some(v) = self.state_button(ui, b, &e.id) {
-                actions.push(Action::Run(v, e.package()));
-            } else if resp.clicked() {
+            if !self.row_buttons(ui, b, &e.package(), actions) && resp.clicked() {
                 actions.push(Action::Open(AppRef::from_package(&e.package())));
             }
         });
@@ -1427,9 +1510,7 @@ impl App {
             let p = &self.store[shown[i]];
             let (resp, right) = self.row(ui, i, &p.name, &p.id, "Microsoft Store");
             let b = Rect::from_min_size(pos2(right.right() - 108.0, right.center().y - 16.0), vec2(108.0, 32.0));
-            if let Some(v) = self.state_button(ui, b, &p.id) {
-                actions.push(Action::Run(v, p.clone()));
-            } else if resp.clicked() {
+            if !self.row_buttons(ui, b, p, actions) && resp.clicked() {
                 actions.push(Action::Open(AppRef::from_package(p)));
             }
         });
@@ -1483,19 +1564,8 @@ impl App {
             };
             let (resp, right) = self.row(ui, i, &pkg.name, &pkg.id, &sub);
             let b1 = Rect::from_min_size(pos2(right.right() - 108.0, right.center().y - 16.0), vec2(108.0, 32.0));
-            match self.state_for(&pkg.id) {
-                BtnState::Busy(v) => busy_at(ui, b1, v, self.progress_of(&pkg.id), &t),
-                st => {
-                    if btn(ui, b1, ("un", &pkg.id), "Uninstall", Kind::Standard, &t) {
-                        actions.push(Action::AskUninstall(pkg.clone()));
-                    } else if st == BtnState::Update
-                        && btn(ui, b1.translate(vec2(-116.0, 0.0)), ("up", &pkg.id), "Update", Kind::Accent, &t)
-                    {
-                        actions.push(Action::Run(Verb::Upgrade, pkg.clone()));
-                    } else if resp.clicked() {
-                        actions.push(Action::Open(AppRef::from_package(pkg)));
-                    }
-                }
+            if !self.row_buttons(ui, b1, pkg, actions) && resp.clicked() {
+                actions.push(Action::Open(AppRef::from_package(pkg)));
             }
         });
     }
@@ -1508,10 +1578,17 @@ impl App {
         let b_all = Rect::from_min_size(pos2(head.right() - 120.0, head.center().y - 16.0), vec2(120.0, 32.0));
         let b_chk = b_all.translate(vec2(-158.0, 0.0)).with_max_x(b_all.left() - 8.0);
         if !self.updates.is_empty() {
-            if self.busy.contains_key(ALL_ID) {
-                busy_at(ui, b_all, Verb::Upgrade, self.progress_of(ALL_ID), &t);
-            } else if btn(ui, b_all, "all", "Update all", Kind::Accent, &t) {
-                actions.push(Action::Run(Verb::Upgrade, Package { id: ALL_ID.into(), ..Default::default() }));
+            let going: Vec<&Package> = self
+                .updates
+                .iter()
+                .filter(|p| self.busy.get(&p.id.to_lowercase()).is_some_and(|j| j.can_cancel()))
+                .collect();
+            if self.updates.iter().any(|p| self.state_for(&p.id) == BtnState::Update) {
+                if btn(ui, b_all, "all", "Update all", Kind::Accent, &t) {
+                    actions.push(Action::UpdateAll);
+                }
+            } else if !going.is_empty() && btn(ui, b_all, "none", "Cancel all", Kind::Standard, &t) {
+                actions.extend(going.iter().map(|p| Action::Cancel(p.id.clone())));
             }
         }
         let kind = if self.loading_updates { Kind::Disabled } else { Kind::Standard };
@@ -1542,18 +1619,8 @@ impl App {
             let sub = format!("{}   {}   {}", pkg.version, icon::ARROW, pkg.available);
             let (resp, right) = self.row(ui, i, &pkg.name, &pkg.id, &sub);
             let b = Rect::from_min_size(pos2(right.right() - 108.0, right.center().y - 16.0), vec2(108.0, 32.0));
-            match self.state_for(&pkg.id) {
-                BtnState::Busy(v) => busy_at(ui, b, v, self.progress_of(&pkg.id), &t),
-                BtnState::Update => {
-                    if btn(ui, b, ("u", &pkg.id), "Update", Kind::Accent, &t) {
-                        actions.push(Action::Run(Verb::Upgrade, pkg.clone()));
-                    } else if resp.clicked() {
-                        actions.push(Action::Open(AppRef::from_package(pkg)));
-                    }
-                }
-                _ => {
-                    btn(ui, b, ("d", &pkg.id), &format!("{}  Updated", icon::CHECK), Kind::Disabled, &t);
-                }
+            if !self.row_buttons(ui, b, pkg, actions) && resp.clicked() {
+                actions.push(Action::Open(AppRef::from_package(pkg)));
             }
         });
     }
@@ -1602,9 +1669,7 @@ impl App {
                 }
                 let (resp, right) = self.row(ui, i, &pkg.name, &pkg.id, &sub);
                 let b = Rect::from_min_size(pos2(right.right() - 108.0, right.center().y - 16.0), vec2(108.0, 32.0));
-                if let Some(v) = self.state_button(ui, b, &pkg.id) {
-                    actions.push(Action::Run(v, pkg.clone()));
-                } else if resp.clicked() {
+                if !self.row_buttons(ui, b, pkg, actions) && resp.clicked() {
                     actions.push(Action::Open(AppRef::from_package(pkg)));
                 }
             });
@@ -1647,9 +1712,26 @@ impl App {
                 ui.add_space(18.0);
                 let w = ui.available_width();
                 let (r, _) = ui.allocate_exact_size(vec2(w, 38.0), Sense::hover());
-                if let Some(v) = self.state_button(ui, r, &a.id) {
-                    actions.push(Action::Run(v, a.package()));
+                let t = &t;
+                match self.state_for(&a.id) {
+                    BtnState::Install => {
+                        if btn(ui, r, "d-in", "Install", Kind::Accent, t) {
+                            actions.push(Action::Run(Verb::Install, a.package()));
+                        }
+                    }
+                    BtnState::Update => {
+                        if btn(ui, r, "d-up", "Update", Kind::Accent, t) {
+                            actions.push(Action::Run(Verb::Upgrade, a.package()));
+                        }
+                    }
+                    BtnState::Installed => {
+                        btn(ui, r, "d-ok", &format!("{}  Installed", icon::CHECK), Kind::Disabled, t);
+                    }
+                    BtnState::Busy(_) => {
+                        self.busy_ui(ui, r, &a.id, t, actions);
+                    }
                 }
+                let t = *t;
                 let st = self.state_for(&a.id);
                 if matches!(st, BtnState::Installed | BtnState::Update) {
                     ui.add_space(4.0);
@@ -1769,9 +1851,11 @@ impl App {
             BtnState::Update => {
                 ui.painter().text(pos2(inner.min.x, by), Align2::LEFT_CENTER, "Update available", reg(12.0), t.link);
             }
-            BtnState::Busy(v) => {
-                spinner_at(ui, pos2(inner.min.x + 6.0, by), 12.0, t.link);
-                ui.painter().text(pos2(inner.min.x + 18.0, by), Align2::LEFT_CENTER, busy_word(v), reg(12.0), t.weak);
+            BtnState::Busy(_) => {
+                let area = Rect::from_min_max(pos2(inner.min.x, by - 14.0), pos2(inner.max.x, by + 14.0));
+                if self.busy_ui(ui, area, a.id, &t, actions) {
+                    return;
+                }
             }
             BtnState::Install => {
                 ui.painter().text(pos2(inner.min.x, by), Align2::LEFT_CENTER, a.category.short(), reg(12.0), t.faint);
@@ -1807,20 +1891,76 @@ impl App {
     }
 
     /// Install / Update / Installed / busy, depending on the app's state.
-    fn state_button(&self, ui: &Ui, rect: Rect, id: &str) -> Option<Verb> {
+    /// The buttons at the right end of a list row. `b` is where a single button goes.
+    /// Returns true if one was clicked.
+    fn row_buttons(&self, ui: &Ui, b: Rect, pkg: &Package, actions: &mut Vec<Action>) -> bool {
         let t = self.t;
-        match self.state_for(id) {
-            BtnState::Install => btn(ui, rect, ("i", id), "Install", Kind::Accent, &t).then_some(Verb::Install),
-            BtnState::Update => btn(ui, rect, ("u", id), "Update", Kind::Accent, &t).then_some(Verb::Upgrade),
-            BtnState::Installed => {
-                btn(ui, rect, ("x", id), &format!("{}  Installed", icon::CHECK), Kind::Disabled, &t);
-                None
+        let id = &pkg.id;
+        let uninstall = |at: Rect| btn(ui, at, ("x", id), "Uninstall", Kind::Standard, &t);
+        let act = match self.state_for(id) {
+            BtnState::Busy(_) => {
+                let wide = b.with_min_x(b.right() - 224.0);
+                return self.busy_ui(ui, wide, id, &t, actions);
             }
-            BtnState::Busy(v) => {
-                busy_at(ui, rect, v, self.progress_of(id), &t);
-                None
+            BtnState::Install => {
+                btn(ui, b, ("i", id), "Install", Kind::Accent, &t).then(|| Action::Run(Verb::Install, pkg.clone()))
             }
+            BtnState::Installed => uninstall(b).then(|| Action::AskUninstall(pkg.clone())),
+            BtnState::Update => {
+                if btn(ui, b.translate(vec2(-116.0, 0.0)), ("u", id), "Update", Kind::Accent, &t) {
+                    Some(Action::Run(Verb::Upgrade, pkg.clone()))
+                } else {
+                    uninstall(b).then(|| Action::AskUninstall(pkg.clone()))
+                }
+            }
+        };
+        let hit = act.is_some();
+        actions.extend(act);
+        hit
+    }
+
+    /// An install in progress: what it's doing, a progress bar, and pause and cancel
+    /// buttons while they can be used. Returns true if one was clicked.
+    fn busy_ui(&self, ui: &Ui, rect: Rect, id: &str, t: &T, actions: &mut Vec<Action>) -> bool {
+        let Some(job) = self.busy.get(&id.to_lowercase()) else { return false };
+        let mut right = rect.right();
+        let mut hit = false;
+        let side = rect.height().min(30.0);
+        if job.can_cancel() {
+            let r = Rect::from_center_size(pos2(right - side / 2.0, rect.center().y), vec2(side, side));
+            if icon_btn(ui, r, ("cancel", id), icon::CANCEL, "Cancel", t) {
+                actions.push(Action::Cancel(id.into()));
+                hit = true;
+            }
+            right = r.left() - 2.0;
         }
+        if job.can_cancel() && (job.can_pause() || job.paused()) {
+            let r = Rect::from_center_size(pos2(right - side / 2.0, rect.center().y), vec2(side, side));
+            let (glyph, tip) = if job.paused() { (icon::PLAY, "Resume") } else { (icon::PAUSE, "Pause") };
+            if icon_btn(ui, r, ("pause", id), glyph, tip, t) {
+                actions.push(Action::Pause(id.into()));
+                hit = true;
+            }
+            right = r.left() - 2.0;
+        }
+        let area = rect.with_max_x(right - 6.0);
+        let (text, fraction) = busy_text(job);
+        let Some(f) = fraction else {
+            spinner_at(ui, pos2(area.left() + 8.0, area.center().y), 14.0, t.link);
+            text_at(ui, pos2(area.left() + 24.0, area.center().y - 9.0), &text, reg(13.0), t.weak, area.width() - 24.0, 1);
+            return hit;
+        };
+        // On a narrow card there's only room for the percentage.
+        let text = if area.width() < 120.0 { text.split("  ·  ").next().unwrap_or("").to_string() } else { text };
+        text_at(ui, pos2(area.left(), area.center().y - 14.0), &text, reg(12.0), t.weak, area.width(), 1);
+        let track = Rect::from_min_size(pos2(area.left(), area.center().y + 6.0), vec2(area.width(), 4.0));
+        ui.painter().rect_filled(track, CornerRadius::same(2), t.divider);
+        if f > 0.0 {
+            let bar = track.with_max_x(track.left() + (track.width() * f).max(4.0));
+            let color = if job.paused() { t.faint } else { t.link };
+            ui.painter().rect_filled(bar, CornerRadius::same(2), color);
+        }
+        hit
     }
 
     fn uninstall_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -1884,21 +2024,46 @@ fn busy_word(v: Verb) -> &'static str {
     }
 }
 
-/// A busy button: a progress bar while downloading, a spinner while installing.
-fn busy_at(ui: &Ui, rect: Rect, v: Verb, progress: Option<f32>, t: &T) {
-    if let Some(f) = progress {
-        let p = ui.painter();
-        let pct = format!("Downloading {}%", (f * 100.0).round() as u32);
-        p.text(pos2(rect.left() + 2.0, rect.center().y - 6.0), Align2::LEFT_CENTER, pct, reg(12.0), t.weak);
-        let track = Rect::from_min_size(pos2(rect.left() + 2.0, rect.center().y + 6.0), vec2(rect.width() - 4.0, 4.0));
-        p.rect_filled(track, CornerRadius::same(2), t.divider);
-        if f > 0.0 {
-            p.rect_filled(track.with_max_x(track.left() + track.width() * f), CornerRadius::same(2), t.link);
-        }
-        return;
+/// What a job is doing, and how far its download is (None: no way to tell).
+fn busy_text(job: &Job) -> (String, Option<f32>) {
+    if job.cancelled() {
+        return ("Cancelling…".into(), None);
     }
-    spinner_at(ui, pos2(rect.left() + 16.0, rect.center().y), 14.0, t.link);
-    ui.painter().text(pos2(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, busy_word(v), reg(13.0), t.weak);
+    match job.stage() {
+        Stage::Waiting => ("Waiting…".into(), None),
+        Stage::Preparing => ("Starting…".into(), None),
+        Stage::Installing => (busy_word(job.verb).into(), None),
+        Stage::Store(f) if job.paused() => (format!("Paused at {}%", (f * 100.0) as u32), Some(f)),
+        Stage::Store(f) if f == 0.0 => ("Starting download…".into(), Some(f)),
+        Stage::Winget(f) | Stage::Store(f) => (format!("Downloading {}%", (f * 100.0) as u32), Some(f)),
+        Stage::Downloading { done, total } => {
+            let mb = |b: u64| format!("{:.1}", b as f64 / 1e6);
+            match total {
+                Some(n) => {
+                    let f = (done as f64 / n as f64).clamp(0.0, 1.0) as f32;
+                    let pct = (f * 100.0) as u32;
+                    let text = if job.paused() {
+                        format!("Paused at {pct}%")
+                    } else {
+                        format!("{pct}%  ·  {} of {} MB", mb(done), mb(n))
+                    };
+                    (text, Some(f))
+                }
+                None if job.paused() => ("Paused".into(), Some(0.0)),
+                None => (format!("{} MB", mb(done)), None),
+            }
+        }
+    }
+}
+
+/// A small square button with just an icon.
+fn icon_btn(ui: &Ui, rect: Rect, salt: impl std::hash::Hash, glyph: &str, tip: &str, t: &T) -> bool {
+    let r = ui.interact(rect, ui.id().with(("icon", salt)), Sense::click());
+    if r.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), t.divider);
+    }
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, reg(13.0), t.weak);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
 }
 
 /// White-on-color button used on the hero banner.
@@ -1973,9 +2138,12 @@ fn list_box(ui: &mut Ui, t: &T, n: usize, mut row: impl FnMut(&mut Ui, usize)) {
     let top = ui.cursor().top();
     let total = n as f32 * ROW_H;
     let full = Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(ui.max_rect().width(), total));
-    ui.painter().rect(full, CornerRadius::same(8), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
-
     let clip = ui.clip_rect();
+    // Only the part on screen: the whole catalog would be a million pixels tall.
+    let shown = full.intersect(clip.expand2(vec2(0.0, 40.0)));
+    if shown.is_positive() {
+        ui.painter().rect(shown, CornerRadius::same(8), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
+    }
     let first = (((clip.top() - top) / ROW_H).floor().max(0.0) as usize).min(n);
     let last = ((((clip.bottom() - top) / ROW_H).ceil().max(0.0) as usize) + 1).clamp(first, n);
     let old = ui.spacing().item_spacing.y;
@@ -2013,6 +2181,10 @@ struct Window(App);
 
 impl egui_software_backend::App for Window {
     fn ui(&mut self, ui: &mut Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
+        // Keep in step with the screen while gliding, for even motion.
+        if self.0.scrolling() {
+            sys::wait_for_screen();
+        }
         self.0.draw(ui);
     }
 }
@@ -2035,6 +2207,15 @@ fn main() {
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([800.0, 520.0])
         .with_icon(Arc::new(sys::app_icon()));
-    let settings = egui_software_backend::SoftwareBackendAppConfiguration::new().viewport_builder(viewport);
-    let _ = egui_software_backend::run_app_with_software_backend(settings, |ctx| Window(App::new(ctx)));
+    let settings = egui_software_backend::SoftwareBackendAppConfiguration::new()
+        .viewport_builder(viewport)
+        // Draw straight to the window: faster when scrolling, and no extra copies in memory.
+        .caching(false);
+    let result = egui_software_backend::run_app_with_software_backend(settings, |ctx| Window(App::new(ctx)));
+    if let (Err(e), Some(dir)) = (&result, winget::data_dir()) {
+        // Leave a trace of why the window closed.
+        let _ = std::fs::write(dir.join("error.txt"), format!("{e}\n{e:?}\n"));
+    }
+    // The window is gone. Stop downloads, but let a setup that's running finish.
+    jobs::finish();
 }

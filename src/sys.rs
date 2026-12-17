@@ -74,6 +74,9 @@ pub mod icon {
     pub const WARNING: &str = "\u{E7BA}";
     pub const CHEVRON: &str = "\u{E76C}";
     pub const ARROW: &str = "\u{E72A}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const PLAY: &str = "\u{E768}";
+    pub const CANCEL: &str = "\u{E711}";
 }
 
 // ---------- Windows API ----------
@@ -86,6 +89,11 @@ mod win {
     extern "system" {
         pub fn GetCurrentProcess() -> isize;
         pub fn SetProcessWorkingSetSize(process: isize, min: usize, max: usize) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub fn DwmFlush() -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -115,6 +123,14 @@ pub fn trim_memory() {
     #[cfg(windows)]
     unsafe {
         win::SetProcessWorkingSetSize(win::GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Waits until the screen has shown the last frame.
+pub fn wait_for_screen() {
+    #[cfg(windows)]
+    unsafe {
+        win::DwmFlush();
     }
 }
 

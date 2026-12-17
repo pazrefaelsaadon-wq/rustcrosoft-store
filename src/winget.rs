@@ -8,9 +8,9 @@ use std::os::windows::process::CommandExt;
 /// Keeps winget from flashing a console window.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Id used for "update every app at once".
-pub const ALL_ID: &str = "__all__";
+/// Lookups run behind the window, so they never make scrolling stutter.
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY: u32 = 0x0000_4000;
 
 const COMMON: [&str; 2] = ["--accept-source-agreements", "--disable-interactivity"];
 
@@ -49,10 +49,22 @@ impl Verb {
 
 /// Runs winget and returns (succeeded, stdout).
 fn run(args: &[&str]) -> Result<(bool, String), String> {
+    // winget now and then exits without a word when several run at once: ask again.
+    for wait in [150, 600] {
+        let r = run_once(args)?;
+        if r.0 || !r.1.trim().is_empty() {
+            return Ok(r);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+    }
+    run_once(args)
+}
+
+fn run_once(args: &[&str]) -> Result<(bool, String), String> {
     let mut cmd = Command::new("winget");
     cmd.args(args).args(COMMON);
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY);
     let out = cmd
         .output()
         .map_err(|e| format!("Could not start winget ({e}). Is App Installer up to date?"))?;
@@ -229,72 +241,87 @@ pub fn parse_progress(seg: &str) -> Option<f32> {
     Some((pct / 100.0).clamp(0.0, 1.0))
 }
 
-/// Like `run`, but reads winget's output as it comes and reports download progress:
-/// Some(fraction) while downloading, None once it moves on to installing.
-fn run_with_progress(args: &[&str], on: &dyn Fn(Option<f32>)) -> Result<(bool, String), String> {
-    use std::io::Read;
-    let mut cmd = Command::new("winget");
-    cmd.args(args).args(COMMON).stdout(std::process::Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start winget ({e}). Is App Installer up to date?"))?;
-    let mut out = child.stdout.take().ok_or("no output")?;
-    let mut all = Vec::new();
-    let mut seg = Vec::new();
-    let mut buf = [0u8; 4096];
-    while let Ok(n) = out.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        for &b in &buf[..n] {
-            all.push(b);
-            if b == b'\r' || b == b'\n' {
-                let s = String::from_utf8_lossy(&seg);
-                if let Some(p) = parse_progress(&s) {
-                    on(Some(p));
-                } else if s.contains("Starting package install") || s.contains("Starting package uninstall") {
-                    on(None);
-                }
-                seg.clear();
-            } else {
-                seg.push(b);
-            }
-        }
-    }
-    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-    Ok((ok, String::from_utf8_lossy(&all).into_owned()))
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Progress {
+    /// winget is downloading (0..1).
+    Download(f32),
+    /// The app's setup is running.
+    Installing,
 }
 
-/// Installs, updates or uninstalls, reporting download progress as it goes.
-pub fn act(verb: Verb, pkg: &Package, on: &dyn Fn(Option<f32>)) -> (bool, String) {
-    let mut args: Vec<&str> = vec![verb.arg()];
-    if pkg.id == ALL_ID {
-        args.push("--all");
+/// What winget is doing, judging by the last line on its screen.
+fn progress_from(lines: &[String]) -> Option<Progress> {
+    let last = lines.last()?;
+    if let Some(f) = parse_progress(last) {
+        Some(Progress::Download(f))
+    } else if last.starts_with("Starting package install") {
+        Some(Progress::Installing)
     } else {
-        args.extend(["--id", pkg.id.as_str(), "--exact"]);
-        if !pkg.source.is_empty() && verb != Verb::Uninstall {
-            args.extend(["--source", pkg.source.as_str()]);
-        }
+        None
+    }
+}
+
+/// Installs, updates or uninstalls, reporting progress as it goes.
+/// Returns (succeeded, winget's last message).
+pub fn act(verb: Verb, pkg: &Package, on: &mut dyn FnMut(Progress), cancelled: &(dyn Fn() -> bool + Sync)) -> (bool, String) {
+    let mut args = vec!["winget", verb.arg(), "--id", pkg.id.as_str(), "--exact"];
+    if !pkg.source.is_empty() && verb != Verb::Uninstall {
+        args.extend(["--source", pkg.source.as_str()]);
     }
     if verb != Verb::Uninstall {
         args.push("--accept-package-agreements");
     }
     args.push("--silent");
-
-    match run_with_progress(&args, on) {
-        Ok((ok, text)) => {
-            let last = clean_lines(&text)
-                .into_iter()
-                .map(|l| l.into_iter().collect::<String>().trim().to_string())
-                .filter(|l| !l.is_empty())
-                .last()
-                .unwrap_or_default();
-            (ok, last)
+    args.extend(COMMON);
+    let mut watch = |s: &crate::term::Screen| {
+        if verb != Verb::Uninstall {
+            if let Some(p) = progress_from(&s.lines()) {
+                on(p);
+            }
         }
+    };
+    match crate::term::run(&args, &mut watch, cancelled) {
+        Ok((ok, screen)) => (ok, screen.lines().pop().unwrap_or_default()),
         Err(e) => (false, e),
     }
+}
+
+/// The installer winget would use for an app.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Installer {
+    pub id: String,
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+}
+
+impl Installer {
+    /// Where winget looks for an installer it has already downloaded. It checks the
+    /// file's hash itself before using it.
+    pub fn cache_path(&self) -> Option<std::path::PathBuf> {
+        let folder = format!("{}.{}", self.id, self.version);
+        let plain = !folder.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) && !folder.ends_with(['.', ' ']);
+        plain.then(|| std::env::temp_dir().join("WinGet").join(folder).join(&self.sha256))
+    }
+}
+
+/// Looks up an app's installer. None when there isn't a plain https download for it.
+pub fn installer(id: &str) -> Option<Installer> {
+    let (ok, text) = run(&["show", "--id", id, "--exact", "--source", "winget"]).ok()?;
+    if ok { parse_installer(&text) } else { None }
+}
+
+fn parse_installer(text: &str) -> Option<Installer> {
+    // "Found jq [jqlang.jq]", then "Version: 1.8.2" on the next line.
+    let found = text.lines().map(str::trim_end).find(|l| l.contains("Found ") && l.ends_with(']'))?;
+    let id = found.trim_end_matches(']').rsplit_once('[')?.1;
+    let version = text.lines().find_map(|l| l.trim().strip_prefix("Version:"))?;
+    // Long links are put on the next line, so look past any line break.
+    let after = |label: &str| text.split_once(label)?.1.split_whitespace().next().map(str::to_string);
+    let url = after("Installer Url:")?;
+    let sha256 = after("Installer SHA256:")?.to_ascii_lowercase();
+    let good = url.starts_with("https://") && sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit());
+    good.then(|| Installer { id: id.into(), version: version.trim().into(), url, sha256 })
 }
 
 // ---------- the whole winget catalog ----------
@@ -423,7 +450,7 @@ pub fn save_store_cache(list: &[Package]) {
     let _ = std::fs::write(dir.join("store.tsv"), text);
 }
 
-fn data_dir() -> Option<std::path::PathBuf> {
+pub fn data_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(std::path::Path::new(&base).join("Rustcrosoft Store"))
 }
@@ -604,6 +631,26 @@ License: GPL-3.0\n";
         assert!(!is_system("OBS Studio", "OBSProject.OBSStudio"));
         assert!(!is_system("Visual Studio Code", "Microsoft.VisualStudioCode"));
         assert!(!is_system("Sdkman", "Foo.Sdkman")); // "sdk" only as its own word
+    }
+
+    #[test]
+    fn installer_info() {
+        let sha = "AB".repeat(32);
+        let t = format!("Found Claude [Anthropic.Claude]\r\nVersion: 19.9903.1\r\nInstaller:\r\n  Installer Type: exe\r\n  Installer Url: \r\nhttps://downloads.claude.ai/x/Claude.exe\r\n  Installer SHA256: {sha}\r\n");
+        let i = parse_installer(&t).unwrap();
+        assert_eq!((i.id.as_str(), i.version.as_str()), ("Anthropic.Claude", "19.9903.1"));
+        assert_eq!(i.url, "https://downloads.claude.ai/x/Claude.exe");
+        assert!(i.cache_path().unwrap().ends_with(format!("WinGet/Anthropic.Claude.19.9903.1/{}", sha.to_lowercase())));
+        assert!(parse_installer(&t.replace("https://", "http://")).is_none());
+        assert!(Installer { version: "< 2".into(), ..i }.cache_path().is_none());
+    }
+
+    #[test]
+    fn stages_from_the_screen() {
+        let l = |s: &str| vec!["Found x".to_string(), s.to_string()];
+        assert_eq!(progress_from(&l("\u{2588}\u{2592} 1.0 MB / 4.0 MB")), Some(Progress::Download(0.25)));
+        assert_eq!(progress_from(&l("Starting package install...")), Some(Progress::Installing));
+        assert_eq!(progress_from(&l("Successfully installed")), None);
     }
 
     #[test]

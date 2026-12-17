@@ -80,9 +80,17 @@ fn cache_dir() -> PathBuf {
     PathBuf::from(base).join("Rustcrosoft Store").join("icons")
 }
 
-fn file_stem(id: &str) -> String {
+pub fn file_stem(id: &str) -> String {
     id.chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') { c.to_ascii_lowercase() } else { '_' })
+        .collect()
+}
+
+/// Ids (as file names) whose icon, or lack of one, is already saved: quick to load.
+pub fn saved() -> std::collections::HashSet<String> {
+    let Ok(dir) = std::fs::read_dir(cache_dir()) else { return Default::default() };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.rsplit_once('.').map(|(stem, _)| stem.to_string()))
         .collect()
 }
 

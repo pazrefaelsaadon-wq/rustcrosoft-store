@@ -35,6 +35,42 @@ pub fn download(url: &str, to: &Path, max_secs: u32) -> bool {
     ok
 }
 
+/// Starts a download that carries on from whatever is already in `to`. The server's
+/// answer is written to `headers`.
+pub fn start_download(url: &str, to: &Path, headers: &Path) -> Option<std::process::Child> {
+    if !url.starts_with("https://") {
+        return None;
+    }
+    curl()
+        // Give up on a connection that has gone silent for 20 seconds.
+        .args(["--speed-limit", "1", "--speed-time", "20", "-C", "-", "-D"])
+        .arg(headers)
+        .arg("-o")
+        .arg(to)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// The full size of a file, from the headers curl saved (redirects come first; the last
+/// answer counts). Knows about resumed downloads: "Content-Range: bytes 500-999/1000".
+pub fn total_size(headers: &str) -> Option<u64> {
+    let text = headers.replace("\r\n", "\n");
+    let last = text.trim_start().split("\n\n").filter(|b| b.starts_with("HTTP/")).last()?;
+    let code = last.split_whitespace().nth(1)?;
+    let field = |name: &str| {
+        last.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+    };
+    match code {
+        "200" => field("content-length")?.parse().ok(),
+        "206" => field("content-range")?.rsplit('/').next()?.parse().ok(),
+        _ => None,
+    }
+    .filter(|n| *n > 0)
+}
+
 /// Like `download`, reporting progress (0..1) from curl's progress meter as it goes.
 pub fn download_progress(url: &str, to: &Path, max_secs: u32, on: &dyn Fn(f32)) -> bool {
     use std::io::Read;
@@ -151,6 +187,15 @@ mod tests {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let long = vec![b'a'; 1000];
         assert_eq!(sha256_hex(&long), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+    }
+
+    #[test]
+    fn sizes_from_headers() {
+        let h = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\nHTTP/2 200 \r\ncontent-length: 1234\r\n\r\n";
+        assert_eq!(total_size(h), Some(1234));
+        assert_eq!(total_size("HTTP/1.1 302 Found\r\nContent-Length: 10\r\n\r\n"), None);
+        assert_eq!(total_size("HTTP/1.1 206 Partial\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\n\r\n"), Some(10));
+        assert_eq!(total_size(""), None);
     }
 
     #[test]
