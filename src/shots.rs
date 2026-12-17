@@ -36,6 +36,8 @@ pub fn run(dir: &str) {
         write_png(&format!("{dir}\\{name}.png"), W, H, &buf);
     };
 
+    app.stage_still = true;
+    app.featured = 0;
     app.set_light(false);
     shot(&mut app, "1-home-dark");
 
@@ -244,4 +246,64 @@ fn write_png(path: &str, w: usize, h: usize, px: &[[u8; 4]]) {
     chunk(b"IDAT", &z);
     chunk(b"IEND", &[]);
     let _ = std::fs::write(path, png);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, Event, PointerButton, Pos2};
+
+    /// Runs frames like the real window, with these events in the first one.
+    fn play(ctx: &egui::Context, app: &mut App, time: &mut f64, events: Vec<Event>, frames: usize) {
+        let mut events = Some(events);
+        for _ in 0..frames {
+            *time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(W as f32, H as f32))),
+                focused: true,
+                time: Some(*time),
+                events: events.take().unwrap_or_default(),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.draw(ui));
+        }
+    }
+
+    /// Clicks through the store the way a person would. Reads this PC's real app lists.
+    #[test]
+    #[ignore]
+    fn live_clicks() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone());
+        app.stage_still = true;
+        app.featured = 0;
+        wait(&mut app, Duration::from_secs(60), |a| !a.all_loading);
+        let mut time = 0.0;
+        play(&ctx, &mut app, &mut time, vec![], 4);
+        let mut click = |app: &mut App, x: f32, y: f32| {
+            let at = pos2(x, y);
+            let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            play(&ctx, app, &mut time, vec![Event::PointerMoved(at)], 3);
+            play(&ctx, app, &mut time, vec![press(true)], 1);
+            play(&ctx, app, &mut time, vec![press(false)], 12);
+        };
+        // The menu at the bottom: Apps, Library, Updates, Settings, Home.
+        for (x, page) in [(460.0, Page::Apps), (565.0, Page::Library), (688.0, Page::Updates), (815.0, Page::Settings), (360.0, Page::Home)] {
+            click(&mut app, x, H as f32 - 41.0);
+            assert_eq!(app.page, page);
+        }
+        // The dots switch the big app.
+        click(&mut app, 898.0, 391.0);
+        assert!(app.featured > 0, "dot");
+        // A cover opens the app's page, and the arrow goes back.
+        click(&mut app, 690.0, 520.0);
+        assert!(matches!(&app.page, Page::Detail(a) if a.id == "Telegram.TelegramDesktop"), "{:?}", app.page);
+        click(&mut app, 57.0, 113.0);
+        assert_eq!(app.page, Page::Home);
+        // The round search button opens a box that's ready for typing.
+        click(&mut app, 1123.0, 39.0);
+        play(&ctx, &mut app, &mut time, vec![Event::Text("krita".into())], 3);
+        assert_eq!(app.query, "krita");
+        assert_eq!(app.page, Page::Search);
+    }
 }

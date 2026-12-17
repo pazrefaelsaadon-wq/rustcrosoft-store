@@ -4,8 +4,8 @@
 
 A tiny, fast app store for Windows 10 and 11, written in Rust on top of winget.
 
-- **Download:** see the [latest release](../../releases/latest) (`Rustcrosoft-Store-Setup.exe`, about 3 MB).
-- Opens in about half a second and uses around 25 MB of memory. It draws on the CPU, so no GPU driver gets loaded.
+- **Download:** see the [latest release](../../releases/latest) (`Rustcrosoft-Store-Setup.exe`, about 4 MB).
+- Opens in about half a second and uses around 20 MB of memory. It draws on the CPU, so no GPU driver gets loaded.
 - Browse 16,000+ winget apps plus Microsoft Store apps, with search as you type, real app icons, one-click installs and updates, and downloads you can pause, resume or cancel.
 - Updates itself: when a new release is out, the button in the title bar lights up.
 

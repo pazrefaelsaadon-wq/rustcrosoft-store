@@ -154,6 +154,10 @@ struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiA
     input_events: Vec<egui::Event>,
     /// When egui next wants a repaint.
     repaint_at: Option<Instant>,
+    /// Rustcrosoft Store addition: when to let go of the window's pixel buffer (8 MB at
+    /// 1770x1140). Windows keeps its own copy of what's shown, so while nothing changes
+    /// ours is dead weight. The next frame makes a new one.
+    idle_at: Option<Instant>,
 }
 
 impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp> Default
@@ -242,6 +246,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             visible,
             input_events: Vec::new(),
             repaint_at: None,
+            idle_at: None,
             software_backend: self.software_backend,
         })
     }
@@ -398,13 +403,17 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
                     event_loop.exit();
                     return;
                 }
-                if let Some(at) = state.repaint_at {
-                    if at <= Instant::now() {
-                        state.repaint_at = None;
-                        state.request_redraw();
-                    } else {
-                        event_loop.set_control_flow(ControlFlow::WaitUntil(at));
-                    }
+                let now = Instant::now();
+                if state.idle_at.is_some_and(|at| at <= now) {
+                    state.idle_at = None;
+                    let _ = state.surface.resize(ONE_PIXEL, ONE_PIXEL);
+                }
+                if state.repaint_at.is_some_and(|at| at <= now) {
+                    state.repaint_at = None;
+                    state.request_redraw();
+                }
+                if let Some(at) = state.repaint_at.into_iter().chain(state.idle_at).min() {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(at));
                 }
             }
             Self::Dead(_) => {
@@ -744,6 +753,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     .map_err(SoftwareBackendAppError::soft_buffer(
                         "softbuffer::Buffer::present",
                     ))?;
+
+                self.idle_at = Some(Instant::now() + std::time::Duration::from_millis(700));
 
                 self.software_backend.last_frame_time = start.map(|a| a.elapsed());
             }

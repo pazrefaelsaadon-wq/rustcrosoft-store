@@ -21,6 +21,55 @@ pub fn bytes_for(id: &str) -> Option<&'static [u8]> {
         .map(|(_, b)| *b)
 }
 
+/// The sharp logo of an app that can be on the stage.
+pub fn big(id: &str) -> Option<&'static [u8]> {
+    BIG_ICONS.iter().find(|(i, _)| i.eq_ignore_ascii_case(id)).map(|(_, b)| *b)
+}
+
+/// A logo's main color, whether it fills its square up to the corners, and whether it's
+/// almost black. `plain` is the color for logos without one.
+pub fn study(img: &ColorImage, plain: Color32) -> (Color32, bool, bool) {
+    let [w, h] = img.size;
+    let mut bins = [[0.0f32; 4]; 12];
+    let (mut light, mut solid) = (0.0, 0.0);
+    for p in &img.pixels {
+        if p.a() < 128 {
+            continue;
+        }
+        let (r, g, b) = (p.r() as f32, p.g() as f32, p.b() as f32);
+        let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+        light += 0.3 * r + 0.59 * g + 0.11 * b;
+        solid += 1.0;
+        if hi - lo < 24.0 {
+            continue;
+        }
+        let hue = egui::ecolor::Hsva::from_srgb([p.r(), p.g(), p.b()]).h;
+        let weight = (hi - lo) / 255.0;
+        let bin = &mut bins[((hue * 12.0) as usize).min(11)];
+        for (sum, v) in bin.iter_mut().zip([r, g, b, 1.0]) {
+            *sum += v * weight;
+        }
+    }
+    let best = bins.iter().max_by(|a, b| a[3].total_cmp(&b[3])).unwrap();
+    let color = if best[3] < solid * 0.03 {
+        plain
+    } else {
+        let c = |i: usize| (best[i] / best[3]) as u8;
+        let mut c = egui::ecolor::Hsva::from_srgb([c(0), c(1), c(2)]);
+        // Orange logos get a violet stage: it suits the store better and sets them off.
+        if (0.01..0.16).contains(&c.h) {
+            c.h = 0.72;
+        }
+        c.s = c.s.clamp(0.55, 0.82);
+        c.v = c.v.clamp(0.5, 0.8);
+        c.into()
+    };
+    let near = |x: usize, y: usize| img.pixels[y * w + x].a() > 200;
+    let (a, b) = (w / 40, h / 40);
+    let full = w > 8 && h > 8 && near(a, b) && near(w - 1 - a, b) && near(a, h - 1 - b) && near(w - 1 - a, h - 1 - b);
+    (color, full, solid > 0.0 && light / solid < 48.0)
+}
+
 pub fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);

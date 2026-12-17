@@ -5,6 +5,7 @@
 mod catalog;
 mod icons;
 mod jobs;
+mod look;
 mod shots;
 mod store;
 mod sys;
@@ -28,17 +29,12 @@ use sys::icon;
 use jobs::{Job, Outcome, Stage};
 use winget::{Package, Verb};
 
-const CARD_W: f32 = 170.0;
-const CARD_H: f32 = 196.0;
-const GAP: f32 = 12.0;
 const ROW_H: f32 = 64.0;
 
 // ---------- theme ----------
 
-/// Colors in the style of Windows 11 apps, with the user's own accent color.
 #[derive(Clone, Copy)]
 pub struct T {
-    window: Color32,
     layer: Color32,
     card: Color32,
     card_hover: Color32,
@@ -50,39 +46,41 @@ pub struct T {
     accent: Color32,
     on_accent: Color32,
     link: Color32,
+    /// Small buttons.
+    soft: Color32,
 }
 
 fn theme(light: bool) -> T {
-    let (accent, on_accent, link) = sys::accent(light);
+    let c = Color32::from_rgb;
     if light {
         T {
-            window: Color32::from_rgb(243, 243, 243),
-            layer: Color32::from_rgb(249, 249, 249),
-            card: Color32::from_rgb(255, 255, 255),
-            card_hover: Color32::from_rgb(246, 246, 246),
-            stroke: Color32::from_rgb(229, 229, 229),
-            divider: Color32::from_rgb(234, 234, 234),
-            text: Color32::from_rgb(27, 27, 27),
-            weak: Color32::from_rgb(96, 96, 96),
-            faint: Color32::from_rgb(140, 140, 140),
-            accent,
-            on_accent,
-            link,
+            layer: c(245, 247, 252),
+            card: Color32::WHITE,
+            card_hover: c(238, 241, 249),
+            stroke: c(224, 229, 240),
+            divider: c(231, 235, 244),
+            text: c(18, 22, 34),
+            weak: c(76, 86, 108),
+            faint: c(104, 114, 138),
+            accent: c(24, 28, 42),
+            on_accent: Color32::WHITE,
+            link: c(79, 88, 214),
+            soft: c(227, 232, 245),
         }
     } else {
         T {
-            window: Color32::from_rgb(32, 32, 32),
-            layer: Color32::from_rgb(39, 39, 39),
-            card: Color32::from_rgb(45, 45, 45),
-            card_hover: Color32::from_rgb(52, 52, 52),
-            stroke: Color32::from_rgb(56, 56, 56),
-            divider: Color32::from_rgb(50, 50, 50),
-            text: Color32::from_rgb(255, 255, 255),
-            weak: Color32::from_rgb(206, 206, 206),
-            faint: Color32::from_rgb(150, 150, 150),
-            accent,
-            on_accent,
-            link,
+            layer: c(11, 14, 21),
+            card: c(21, 26, 36),
+            card_hover: c(29, 35, 48),
+            stroke: c(34, 41, 55),
+            divider: c(32, 38, 51),
+            text: Color32::WHITE,
+            weak: c(195, 205, 224),
+            faint: c(146, 157, 181),
+            accent: Color32::WHITE,
+            on_accent: c(11, 14, 21),
+            link: c(139, 152, 255),
+            soft: c(40, 47, 62),
         }
     }
 }
@@ -91,7 +89,7 @@ fn apply_theme(ctx: &egui::Context, light: bool) {
     let t = theme(light);
     let which = if light { egui::Theme::Light } else { egui::Theme::Dark };
     let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
-    v.panel_fill = t.window;
+    v.panel_fill = t.layer;
     v.window_fill = t.card;
     v.window_stroke = Stroke::new(1.0_f32, t.stroke);
     v.extreme_bg_color = t.card;
@@ -99,7 +97,7 @@ fn apply_theme(ctx: &egui::Context, light: bool) {
     v.selection.bg_fill = t.link.gamma_multiply(0.45);
     v.selection.stroke = Stroke::new(1.0_f32, t.link);
     v.hyperlink_color = t.link;
-    v.window_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = CornerRadius::same(14);
     v.override_text_color = None;
     for w in [
         &mut v.widgets.noninteractive,
@@ -108,7 +106,7 @@ fn apply_theme(ctx: &egui::Context, light: bool) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(5);
+        w.corner_radius = CornerRadius::same(16);
         w.expansion = 0.0;
     }
     v.widgets.inactive.weak_bg_fill = t.card;
@@ -150,25 +148,10 @@ fn tile_color(id: &str) -> Color32 {
         Color32::from_rgb(16, 124, 16),
         Color32::from_rgb(78, 82, 206),
         Color32::from_rgb(194, 57, 179),
-        Color32::from_rgb(202, 80, 16),
+        Color32::from_rgb(12, 138, 126),
     ];
     let h = id.to_lowercase().bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
     COLORS[(h % COLORS.len() as u32) as usize]
-}
-
-/// A rounded colored square with the app's first letter. Stands in for app logos,
-/// which winget does not provide.
-fn tile(ui: &Ui, rect: Rect, name: &str, id: &str) {
-    let r = (rect.width() * 0.22) as u8;
-    let c = tile_color(id);
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(r), c);
-    let letter = name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".into());
-    p.text(rect.center(), Align2::CENTER_CENTER, letter, semi(rect.height() * 0.44), Color32::WHITE);
 }
 
 /// Paints text cut to `rows` lines with "…"; returns its height.
@@ -211,13 +194,13 @@ fn btn(ui: &Ui, rect: Rect, salt: impl std::hash::Hash, label: &str, kind: Kind,
             (f, Stroke::NONE, t.on_accent, semi(13.5))
         }
         Kind::Standard => {
-            let f = if down { t.layer } else if r.hovered() { t.card_hover } else { t.card };
-            (f, Stroke::new(1.0_f32, t.stroke), if down { t.weak } else { t.text }, reg(13.5))
+            let f = if r.hovered() && !down { mix(t.soft, t.text, 0.1) } else { t.soft };
+            (f, Stroke::NONE, if down { t.weak } else { t.text }, semi(13.0))
         }
         Kind::Disabled => (t.card, Stroke::new(1.0_f32, t.divider), t.faint, reg(13.5)),
     };
     let p = ui.painter();
-    p.rect(rect, CornerRadius::same(5), fill, stroke, StrokeKind::Inside);
+    p.rect(rect, CornerRadius::same((rect.height() / 2.0) as u8), fill, stroke, StrokeKind::Inside);
     p.text(rect.center(), Align2::CENTER_CENTER, label, font, color);
     if kind != Kind::Disabled {
         r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -287,6 +270,8 @@ enum Msg {
     Store { list: Vec<Package>, done: bool },
     /// An icon fetched by a worker (None: the app has no usable icon).
     Icon { id: String, img: Option<egui::ColorImage> },
+    /// Everything in the Start menu: name, and what to start.
+    StartMenu(Vec<(String, String)>),
     /// Whether a newer Rustcrosoft Store is out.
     SelfCheck(Result<Option<update::Release>, String>),
     /// The new setup failed to download or start.
@@ -311,6 +296,29 @@ struct IconJobs {
     missing: HashSet<String>,
 }
 
+/// A logo ready to draw.
+#[derive(Clone)]
+struct Logo {
+    /// None: the app has no logo.
+    tex: Option<egui::TextureHandle>,
+    /// The frame it was last drawn in.
+    seen: u64,
+    /// Its main color.
+    color: Color32,
+    /// It fills its whole square, corners too.
+    full: bool,
+    /// It's so dark that it needs a light tile behind it.
+    dark: bool,
+}
+
+impl Logo {
+    fn new(ctx: &egui::Context, key: &str, id: &str, img: Option<egui::ColorImage>) -> Self {
+        let (color, full, dark) = img.as_ref().map_or((tile_color(id), false, false), |i| icons::study(i, tile_color(id)));
+        let tex = img.map(|img| ctx.load_texture(format!("icon-{key}"), img, egui::TextureOptions::LINEAR));
+        Self { tex, seen: ctx.cumulative_pass_nr(), color, full, dark }
+    }
+}
+
 enum Action {
     Go(Page),
     Open(AppRef),
@@ -329,7 +337,9 @@ enum Action {
     ClearLogos,
     SetCategory(Option<Category>),
     StoreTab,
-    Featured(usize),
+    Featured(i64),
+    /// Start an installed app.
+    Launch(String),
     UpdateSelf,
 }
 
@@ -346,6 +356,10 @@ pub struct App {
     t: T,
 
     pub query: String,
+    /// The search box is open (it's a round button otherwise).
+    search_open: bool,
+    /// How far the page is scrolled.
+    scrolled: std::cell::Cell<f32>,
     search_due: Option<Instant>,
     searched_for: String,
     search_gen: u64,
@@ -356,6 +370,9 @@ pub struct App {
 
     installed: Vec<Package>,
     installed_ids: HashSet<String>,
+    /// Popular apps that were installed without winget, which lists them under an id of its
+    /// own: their usual lowercase id, and the package as winget knows it.
+    aliases: HashMap<String, Package>,
     updates: Vec<Package>,
     update_ids: HashSet<String>,
     pub loading_installed: bool,
@@ -373,7 +390,16 @@ pub struct App {
 
     filter: String,
     pub category: Option<Category>,
-    featured: usize,
+    /// The app on the stage. Counts on past the last one, so the stage always slides onward.
+    featured: i64,
+    stage_since: Instant,
+    stage_hover: std::cell::Cell<bool>,
+    /// Keeps the stage from turning (for screenshots).
+    pub stage_still: bool,
+    glow_tex: std::cell::OnceCell<egui::TextureHandle>,
+    start_menu: Vec<(String, String)>,
+    /// Installed apps that can be opened: lowercase id, and what to start.
+    openable: HashMap<String, String>,
 
     /// Every app in the winget catalog, for browsing and instant search.
     all: winget::Catalog,
@@ -388,9 +414,8 @@ pub struct App {
     pub store_loading: bool,
     /// The Apps page shows the Microsoft Store list (the default).
     pub store_tab: bool,
-    /// Decoded icon textures, made the first time each icon is shown.
-    /// Loaded icons (None: the app has none), and the frame each was last drawn in.
-    icon_cache: std::cell::RefCell<HashMap<String, (Option<egui::TextureHandle>, u64)>>,
+    /// Loaded logos, by lowercase id ("big:" in front for the sharp ones on the stage).
+    icon_cache: std::cell::RefCell<HashMap<String, Logo>>,
     /// Icons shown this frame that aren't loaded yet; handed to the workers after drawing.
     icon_want: std::cell::RefCell<Vec<String>>,
     icon_jobs: Arc<(Mutex<IconJobs>, std::sync::Condvar)>,
@@ -405,6 +430,8 @@ pub struct App {
     scroll_at: Option<Instant>,
 
     was_focused: bool,
+    /// The color the window's title bar was given.
+    title_color: Option<Color32>,
     trim_due: Option<Instant>,
 }
 
@@ -423,8 +450,8 @@ impl App {
         let featured = (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() / 60)
-            .unwrap_or(0) as usize)
-            % FEATURED.len();
+            .unwrap_or(0) as i64)
+            % FEATURED.len() as i64;
 
         let mut app = Self {
             ctx,
@@ -437,6 +464,8 @@ impl App {
             self_check_failed: false,
             t: theme(light),
             query: String::new(),
+            search_open: false,
+            scrolled: Default::default(),
             search_due: None,
             searched_for: String::new(),
             search_gen: 0,
@@ -446,6 +475,7 @@ impl App {
             search_error: None,
             installed: Vec::new(),
             installed_ids: HashSet::new(),
+            aliases: HashMap::new(),
             updates: Vec::new(),
             update_ids: HashSet::new(),
             loading_installed: false,
@@ -460,6 +490,12 @@ impl App {
             filter: String::new(),
             category: None,
             featured,
+            stage_since: Instant::now(),
+            stage_hover: Default::default(),
+            stage_still: false,
+            glow_tex: Default::default(),
+            start_menu: Vec::new(),
+            openable: HashMap::new(),
             all: Default::default(),
             all_shown: Default::default(),
             all_loading: false,
@@ -477,6 +513,7 @@ impl App {
             scroll_left: 0.0,
             scroll_at: None,
             was_focused: true,
+            title_color: None,
             trim_due: None,
         };
         app.set_installed(installed);
@@ -640,54 +677,39 @@ impl App {
     }
 
     fn logo(&self, ui: &Ui, rect: Rect) {
-        let tex = self
-            .icon_cache
-            .borrow_mut()
-            .entry("__logo__".into())
-            .or_insert_with(|| {
-                let img = icons::decode(sys::LOGO_PNG);
-                // u64::MAX: never counts as unused.
-                (img.map(|img| ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR)), u64::MAX)
-            })
-            .0
-            .clone();
-        if let Some(t) = tex {
+        let mut cache = self.icon_cache.borrow_mut();
+        let l = cache.entry("__logo__".into()).or_insert_with(|| {
+            // u64::MAX: never counts as unused.
+            Logo { seen: u64::MAX, ..Logo::new(ui.ctx(), "logo", "", icons::decode(sys::LOGO_PNG)) }
+        });
+        if let Some(t) = &l.tex {
             ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
 
-    /// Draws the app's icon: built in, or fetched (a letter tile until it arrives,
-    /// and for apps that have no icon).
-    fn icon(&self, ui: &Ui, rect: Rect, name: &str, id: &str) {
-        let key = id.to_lowercase();
-        let now = ui.ctx().cumulative_pass_nr();
-        let known = self.icon_cache.borrow_mut().get_mut(&key).map(|v| {
-            v.1 = now;
-            v.0.clone()
-        });
-        let tex = match known {
-            Some(t) => t,
-            None => match icons::bytes_for(id).and_then(icons::decode) {
-                Some(img) => {
-                    let t = ui.ctx().load_texture(format!("icon-{key}"), img, egui::TextureOptions::LINEAR);
-                    self.icon_cache.borrow_mut().insert(key, (Some(t.clone()), now));
-                    Some(t)
-                }
-                None => {
-                    if !id.is_empty() && !id.contains('\\') {
-                        self.icon_want.borrow_mut().push(id.to_string());
-                    }
-                    None
-                }
-            },
-        };
-        match tex {
-            Some(t) => {
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().image(t.id(), rect, uv, Color32::WHITE);
-            }
-            None => tile(ui, rect, name, id),
+    /// The app's logo: built in, or fetched (None until it arrives).
+    fn logo_of(&self, ui: &Ui, id: &str, big: bool) -> Option<Logo> {
+        let sharp = if big { icons::big(id) } else { None };
+        let key = if sharp.is_some() { format!("big:{}", id.to_lowercase()) } else { id.to_lowercase() };
+        if let Some(l) = self.icon_cache.borrow_mut().get_mut(&key) {
+            l.seen = ui.ctx().cumulative_pass_nr();
+            return Some(l.clone());
         }
+        if let Some(img) = sharp.or_else(|| icons::bytes_for(id)).and_then(icons::decode) {
+            let l = Logo::new(ui.ctx(), &key, id, Some(img));
+            let mut cache = self.icon_cache.borrow_mut();
+            if sharp.is_some() {
+                // The sharp ones are big: keep only those on screen.
+                let now = l.seen;
+                cache.retain(|k, v| !k.starts_with("big:") || v.seen + 3 > now);
+            }
+            cache.insert(key, l.clone());
+            return Some(l);
+        }
+        if !id.is_empty() && !id.contains('\\') {
+            self.icon_want.borrow_mut().push(id.to_string());
+        }
+        None
     }
 
     pub fn set_light(&mut self, light: bool) {
@@ -725,6 +747,28 @@ impl App {
         list.retain(|p| seen.insert((p.id.to_lowercase(), p.name.clone())));
         self.installed_ids = list.iter().map(|p| p.id.to_lowercase()).collect();
         self.installed = list;
+        self.aliases = CATALOG
+            .iter()
+            .filter(|a| !self.installed_ids.contains(&a.id.to_lowercase()))
+            .filter_map(|a| Some((a.id.to_lowercase(), self.installed.iter().find(|p| is_foreign(p, a))?.clone())))
+            .collect();
+        self.installed_ids.extend(self.aliases.keys().cloned());
+        self.match_start_menu();
+    }
+
+    /// The id whose logo to show for an installed app.
+    fn logo_id<'a>(&'a self, p: &'a Package) -> &'a str {
+        self.aliases.iter().find(|(_, a)| a.id == p.id).map_or(&p.id, |(id, _)| id)
+    }
+
+    /// Works out which installed apps have a Start menu entry to open.
+    fn match_start_menu(&mut self) {
+        self.openable = sys::match_apps(self.installed.iter().map(|p| (p.id.as_str(), p.name.as_str())), &self.start_menu);
+        for (id, p) in &self.aliases {
+            if let Some(app) = self.openable.get(&p.id.to_lowercase()).cloned() {
+                self.openable.insert(id.clone(), app);
+            }
+        }
     }
 
     fn set_updates(&mut self, list: Vec<Package>) {
@@ -913,6 +957,7 @@ impl App {
                     match r {
                         Ok(list) => {
                             self.set_installed(list);
+                            self.spawn(|| Msg::StartMenu(sys::start_menu()));
                             winget::save_cache(&self.installed, &self.updates);
                         }
                         Err(e) => self.set_status(e, false),
@@ -969,15 +1014,18 @@ impl App {
                     let mut cache = self.icon_cache.borrow_mut();
                     // Keep the icons seen last; others come back from disk in an instant.
                     if cache.len() >= 160 {
-                        let mut seen: Vec<u64> = cache.values().map(|v| v.1).collect();
+                        let mut seen: Vec<u64> = cache.values().map(|v| v.seen).collect();
                         seen.sort_unstable();
                         let old = seen[seen.len() / 2].min(now.saturating_sub(3));
-                        cache.retain(|_, v| v.1 > old);
+                        cache.retain(|_, v| v.seen > old);
                     }
-                    let tex = img.map(|img| {
-                        self.ctx.load_texture(format!("icon-{}", id.to_lowercase()), img, egui::TextureOptions::LINEAR)
-                    });
-                    cache.insert(id.to_lowercase(), (tex, now));
+                    let key = id.to_lowercase();
+                    let l = Logo::new(&self.ctx, &key, &id, img);
+                    cache.insert(key, l);
+                }
+                Msg::StartMenu(list) => {
+                    self.start_menu = list;
+                    self.match_start_menu();
                 }
                 Msg::SelfCheck(r) => {
                     self.self_check_failed = r.is_err();
@@ -1049,7 +1097,10 @@ impl App {
                 Action::Open(a) => self.go(Page::Detail(a)),
                 Action::Back => self.back(),
                 Action::Run(v, p) => self.start(v, p),
-                Action::AskUninstall(p) => self.confirm_uninstall = Some(p),
+                Action::AskUninstall(p) => {
+                    let known = self.aliases.get(&p.id.to_lowercase()).cloned();
+                    self.confirm_uninstall = Some(known.unwrap_or(p));
+                }
                 Action::UpdateAll => {
                     for p in self.updates.clone() {
                         if self.state_for(&p.id) == BtnState::Update {
@@ -1088,7 +1139,11 @@ impl App {
                     self.category = None;
                     self.store_tab = true;
                 }
-                Action::Featured(i) => self.featured = i,
+                Action::Featured(i) => {
+                    self.featured = i;
+                    self.stage_since = Instant::now();
+                }
+                Action::Launch(app) => sys::launch(&app),
                 Action::UpdateSelf => {
                     if let SelfUpdate::Available(rel) = self.self_update.clone() {
                         self.self_update = SelfUpdate::Installing;
@@ -1141,6 +1196,10 @@ impl App {
 
         // Give unused memory back to Windows when the window goes to the background.
         let focused = ctx.input(|i| i.focused);
+        if focused && self.title_color != Some(self.t.layer) {
+            self.title_color = Some(self.t.layer);
+            sys::color_title_bar(self.t.layer, self.light);
+        }
         if self.was_focused && !focused {
             sys::trim_memory();
         }
@@ -1159,189 +1218,59 @@ impl App {
             actions.push(Action::Back);
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
+            self.search_open = true;
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("search")));
         }
 
-        let t = self.t;
-        // Only the spot behind the content's rounded corner needs a background;
-        // painting the whole window here would cost a full extra pass per frame.
-        let corner = Rect::from_min_size(ui.max_rect().min + vec2(76.0, 56.0), vec2(12.0, 12.0));
-        ui.painter().rect_filled(corner, CornerRadius::ZERO, t.window);
-
-        egui::Panel::top("titlebar")
-            .exact_size(56.0)
-            .frame(egui::Frame::new().fill(t.window).inner_margin(Margin::symmetric(16, 0)))
-            .show_inside(ui, |ui| self.title_bar(ui, &mut actions));
-
-        egui::Panel::left("rail")
-            .exact_size(76.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(t.window).inner_margin(Margin { left: 6, right: 6, top: 2, bottom: 10 }))
-            .show_inside(ui, |ui| self.rail(ui, &mut actions));
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(t.layer)
-                    .stroke(Stroke::new(1.0_f32, t.divider))
-                    .corner_radius(CornerRadius { nw: 8, ne: 0, sw: 0, se: 0 })
-                    .inner_margin(Margin { left: 36, right: 22, top: 26, bottom: 0 }),
-            )
-            .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .id_salt(page_key(&self.page))
-                    .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width() - 14.0);
-                        match self.page.clone() {
-                            Page::Home => self.home(ui, &mut actions),
-                            Page::Apps => self.apps(ui, &mut actions),
-                            Page::Library => self.library(ui, &mut actions),
-                            Page::Updates => self.updates_page(ui, &mut actions),
-                            Page::Search => self.search_page(ui, &mut actions),
-                            Page::Detail(a) => self.detail(ui, &a, &mut actions),
-                            Page::Settings => self.settings(ui, &mut actions),
-                        }
-                        ui.add_space(32.0);
-                    });
+        self.turn_stage(focused);
+        let full = ui.max_rect();
+        self.backdrop(ui, full);
+        self.header(ui, full.with_max_y(full.top() + look::HEAD_H), &mut actions);
+        let body = full.with_min_y(full.top() + look::HEAD_H);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+            let out = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(page_key(&self.page)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                let page = self.page.clone();
+                if page == Page::Home {
+                    return self.home(ui, &mut actions);
+                }
+                if let Page::Detail(a) = &page {
+                    return self.detail(ui, a, &mut actions);
+                }
+                look::page_frame(look::margin(full.width())).show(ui, |ui| {
+                    ui.add_space(6.0);
+                    match page {
+                        Page::Apps => self.apps(ui, &mut actions),
+                        Page::Library => self.library(ui, &mut actions),
+                        Page::Updates => self.updates_page(ui, &mut actions),
+                        Page::Search => self.search_page(ui, &mut actions),
+                        Page::Settings | Page::Home | Page::Detail(_) => self.settings(ui, &mut actions),
+                    }
+                });
             });
-
+            let y = out.state.offset.y;
+            if self.scrolled.replace(y) != y {
+                ctx.request_repaint(); // the light behind moves along
+            }
+        });
+        self.menu(&ctx, full, &mut actions);
+        self.toast(&ctx, full);
         self.uninstall_dialog(&ctx, &mut actions);
         self.apply(actions);
         self.sync_icon_queue();
-    }
-
-    fn title_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let t = self.t;
-        let full = ui.max_rect();
-        let cy = full.center().y;
-
-        // Back arrow, logo and name on the left.
-        let mut x = full.left();
-        let can_back = !self.history.is_empty() && self.page != Page::Home;
-        let back = Rect::from_center_size(pos2(x + 16.0, cy), vec2(32.0, 32.0));
-        let r = ui.interact(back, ui.id().with("back"), if can_back { Sense::click() } else { Sense::hover() });
-        if can_back && r.hovered() {
-            ui.painter().rect_filled(back, CornerRadius::same(5), t.card_hover);
-        }
-        ui.painter().text(back.center(), Align2::CENTER_CENTER, icon::BACK, reg(13.0), if can_back { t.text } else { t.faint });
-        if can_back && r.clicked() {
-            actions.push(Action::Back);
-        }
-        x += 44.0;
-        let logo = Rect::from_center_size(pos2(x + 10.0, cy), vec2(20.0, 20.0));
-        self.logo(ui, logo);
-        ui.painter().text(pos2(x + 30.0, cy), Align2::LEFT_CENTER, "Rustcrosoft Store", reg(12.5), t.weak);
-
-        // Search in the middle.
-        let w = (full.width() - 560.0).clamp(260.0, 560.0);
-        let search = Rect::from_center_size(pos2(full.center().x, cy), vec2(w, 34.0));
-        let edit = egui::TextEdit::singleline(&mut self.query)
-            .id(egui::Id::new("search"))
-            .hint_text(egui::RichText::new("Search apps, games and more").color(t.faint))
-            .margin(Margin { left: 12, right: 34, top: 8, bottom: 8 })
-            .font(reg(14.0))
-            .text_color(t.text)
-            .desired_width(w);
-        let resp = ui.put(search, edit);
-        ui.painter().text(
-            pos2(search.right() - 18.0, cy),
-            Align2::CENTER_CENTER,
-            icon::SEARCH,
-            reg(13.0),
-            t.weak,
-        );
-        if resp.changed() {
-            self.on_query_changed();
-        }
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            self.search_now();
-        }
-
-        // Rustcrosoft Store's own update button, far right: accent when a new version
-        // is out, grey when there's nothing to update.
-        let ub = Rect::from_min_max(pos2(full.right() - 148.0, cy - 16.0), pos2(full.right(), cy + 16.0));
-        let (label, kind) = match &self.self_update {
-            SelfUpdate::Available(r) => (format!("{}  Update to {}", icon::UPDATES, r.version), Kind::Accent),
-            SelfUpdate::Checking => ("Checking…".to_string(), Kind::Disabled),
-            SelfUpdate::Installing => {
-                let f = *self.self_progress.lock().unwrap();
-                (format!("Downloading {}%", (f * 100.0).round() as u32), Kind::Disabled)
-            }
-            SelfUpdate::UpToDate => (format!("{}  Up to date", icon::CHECK), Kind::Disabled),
-        };
-        if btn(ui, ub, "self-update", &label, kind, &t) {
-            actions.push(Action::UpdateSelf);
-        }
-        if self.self_update == SelfUpdate::Installing {
-            // Progress bar along the bottom of the button.
-            let f = *self.self_progress.lock().unwrap();
-            let bar = Rect::from_min_max(pos2(ub.left() + 6.0, ub.bottom() - 5.0), pos2(ub.right() - 6.0, ub.bottom() - 2.0));
-            ui.painter().rect_filled(bar, CornerRadius::same(2), t.divider);
-            ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * f), CornerRadius::same(2), t.link);
-        }
-        let hover = ui.interact(ub, ui.id().with("self-update-tip"), Sense::hover());
-        hover.on_hover_text(match &self.self_update {
-            SelfUpdate::Available(r) => format!("Rustcrosoft Store {} is out (you have {})", r.version, update::CURRENT),
-            _ => format!("Rustcrosoft Store {}", update::CURRENT),
-        });
-        let full = Rect::from_min_max(full.min, pos2(ub.left() - 14.0, full.bottom()));
-
-        // Status on the right.
-        let working = !self.busy.is_empty() || self.loading_installed || self.loading_updates;
-        let text = if !self.status.is_empty() {
-            self.status.clone()
-        } else if self.loading_installed || self.loading_updates {
-            "Checking your apps…".into()
-        } else {
-            String::new()
-        };
-        if !text.is_empty() {
-            let max_w = (full.right() - search.right() - 60.0).max(40.0);
-            let color = if self.status_ok { t.weak } else { Color32::from_rgb(255, 120, 110) };
-            let mut job = LayoutJob::single_section(text, TextFormat::simple(reg(12.5), color));
-            job.wrap = TextWrapping { max_width: max_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-            let g = ui.painter().layout_job(job);
-            let pos = pos2(full.right() - g.size().x, cy - g.size().y / 2.0);
-            if working {
-                spinner_at(ui, pos2(pos.x - 14.0, cy), 13.0, t.link);
-            }
-            ui.painter().galley(pos, g, color);
-        }
-    }
-
-    fn rail(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let t = self.t;
-        let on = |pg: &Page| std::mem::discriminant(pg) == std::mem::discriminant(&self.page);
-        let items: [(&str, &str, Page, usize); 4] = [
-            (icon::HOME, "Home", Page::Home, 0),
-            (icon::APPS, "Apps", Page::Apps, 0),
-            (icon::LIBRARY, "Library", Page::Library, 0),
-            (icon::UPDATES, "Updates", Page::Updates, self.updates.len()),
-        ];
-        for (ic, label, page, badge) in items {
-            if rail_item(ui, &t, ic, label, on(&page), badge) {
-                actions.push(Action::Go(page));
-            }
-        }
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            if rail_item(ui, &t, icon::SETTINGS, "Settings", on(&Page::Settings), 0) {
-                actions.push(Action::Go(Page::Settings));
-            }
-        });
     }
 
     // ---------- pages ----------
 
     fn settings(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let t = self.t;
-        ui.label(egui::RichText::new("Settings").font(semi(28.0)).color(t.text));
+        ui.label(egui::RichText::new("Settings").font(semi(32.0)).color(t.text));
         ui.add_space(20.0);
 
         // Each setting is a card: icon, title and explanation, with its buttons at the right.
         let card = |ui: &mut Ui, glyph: &str, title: &str, sub: &str, right_w: f32| -> Rect {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
-            ui.painter().rect(r, CornerRadius::same(8), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
+            ui.painter().rect(r, CornerRadius::same(16), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
             ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::CENTER_CENTER, glyph, reg(18.0), t.text);
             let w = (r.width() - 64.0 - right_w - 36.0).max(80.0);
             text_at(ui, pos2(r.left() + 64.0, r.center().y - 20.0), title, semi(14.5), t.text, w, 1);
@@ -1397,125 +1326,10 @@ impl App {
         }
     }
 
-    fn home(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        self.hero(ui, actions);
-        ui.add_space(30.0);
-        let per_row = (((ui.available_width() + GAP) / (CARD_W + GAP)).floor() as usize).max(1);
-        for cat in Category::ALL {
-            if self.section_header(ui, cat.title(), true) {
-                actions.push(Action::SetCategory(Some(cat)));
-                actions.push(Action::Go(Page::Apps));
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = GAP;
-                for a in CATALOG.iter().filter(|a| a.category == cat).take(per_row) {
-                    self.card(ui, a, actions);
-                }
-            });
-            ui.add_space(30.0);
-        }
-    }
-
-    /// Section title with an optional "See all" link; returns true when the link is clicked.
-    fn section_header(&self, ui: &mut Ui, title: &str, see_all: bool) -> bool {
-        let t = self.t;
-        let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
-        ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, title, semi(20.0), t.text);
-        if !see_all {
-            return false;
-        }
-        let label = format!("See all  {}", icon::CHEVRON);
-        let g = ui.painter().layout_no_wrap(label.clone(), reg(13.0), t.link);
-        let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 12.0, rect.center().y - 14.0), vec2(g.size().x + 12.0, 28.0));
-        let resp = ui.interact(r, ui.id().with(("seeall", title)), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(r, CornerRadius::same(5), t.card_hover);
-        }
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, reg(13.0), t.link);
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-    }
-
-    fn hero(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let t = self.t;
-        let Some(app) = catalog::find(FEATURED[self.featured % FEATURED.len()]) else { return };
-        let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 290.0), Sense::click());
-        let base = tile_color(app.id);
-        // Solid deep color: gradients band visibly on the CPU renderer.
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(10), mix(base, Color32::from_rgb(8, 10, 22), 0.55));
-        // A soft glow behind the big tile.
-        let clip = ui.painter().with_clip_rect(rect.shrink(1.0));
-        let glow_c = pos2(rect.right() - 190.0, rect.center().y);
-        for (r, alpha) in [(170.0, 10u8), (125.0, 12), (90.0, 14)] {
-            clip.circle_filled(glow_c, r, Color32::from_rgba_unmultiplied(255, 255, 255, alpha));
-        }
-        if w > 700.0 {
-            let tr = Rect::from_center_size(glow_c, vec2(132.0, 132.0));
-            self.icon(ui, tr, app.name, app.id);
-        }
-
-        let x = rect.left() + 40.0;
-        let text_w = (w - 420.0).max(240.0);
-        let white = Color32::WHITE;
-        let soft = Color32::from_white_alpha(205);
-        let chip = Rect::from_min_size(pos2(x, rect.top() + 36.0), vec2(78.0, 22.0));
-        p.rect_filled(chip, CornerRadius::same(11), Color32::from_white_alpha(34));
-        p.text(chip.center(), Align2::CENTER_CENTER, "Featured", reg(11.5), white);
-        text_at(ui, pos2(x, rect.top() + 70.0), app.name, semi(40.0), white, text_w, 1);
-        text_at(ui, pos2(x, rect.top() + 126.0), app.blurb, reg(17.0), soft, text_w, 2);
-        text_at(ui, pos2(x, rect.top() + 154.0), app.publisher, reg(13.0), Color32::from_white_alpha(150), text_w, 1);
-
-        let b1 = Rect::from_min_size(pos2(x, rect.bottom() - 74.0), vec2(124.0, 36.0));
-        let b2 = b1.translate(vec2(134.0, 0.0));
-        let mut used = false;
-        match self.state_for(app.id) {
-            BtnState::Install | BtnState::Update => {
-                let label = if self.state_for(app.id) == BtnState::Update { "Update" } else { "Install" };
-                if hero_btn(ui, b1, ("hero-install", app.id), label, true) {
-                    let v = if label == "Update" { Verb::Upgrade } else { Verb::Install };
-                    actions.push(Action::Run(v, AppRef::from_catalog(app).package()));
-                    used = true;
-                }
-            }
-            BtnState::Installed => {
-                hero_btn(ui, b1, ("hero-inst", app.id), &format!("{}  Installed", icon::CHECK), false);
-            }
-            BtnState::Busy(_) => {
-                let area = Rect::from_min_size(b1.min, vec2(258.0, 36.0));
-                // The banner is dark in both themes.
-                let dark = T { weak: white, link: white, divider: Color32::from_white_alpha(60), ..theme(false) };
-                used |= self.busy_ui(ui, area, app.id, &dark, actions);
-            }
-        }
-        if !self.busy.contains_key(&app.id.to_lowercase()) && hero_btn(ui, b2, ("hero-more", app.id), "Details", false) {
-            actions.push(Action::Open(AppRef::from_catalog(app)));
-            used = true;
-        }
-        if !used && resp.clicked() {
-            actions.push(Action::Open(AppRef::from_catalog(app)));
-        }
-
-        // Dots to switch the featured app.
-        let n = FEATURED.len();
-        for i in 0..n {
-            let c = pos2(rect.right() - 28.0 - (n - 1 - i) as f32 * 16.0, rect.bottom() - 24.0);
-            let hit = ui.interact(Rect::from_center_size(c, vec2(14.0, 14.0)), ui.id().with(("dot", i)), Sense::click());
-            let on = i == self.featured % n;
-            let col = if on { white } else { Color32::from_white_alpha(if hit.hovered() { 160 } else { 90 }) };
-            ui.painter().circle_filled(c, if on { 4.0 } else { 3.5 }, col);
-            if hit.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                actions.push(Action::Featured(i));
-            }
-        }
-        let _ = t;
-    }
-
     fn apps(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let t = self.t;
-        ui.label(egui::RichText::new("Apps").font(semi(28.0)).color(t.text));
+        let title = if self.category == Some(Category::Games) { "Games" } else { "Apps" };
+        ui.label(egui::RichText::new(title).font(semi(32.0)).color(t.text));
         ui.add_space(14.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1534,12 +1348,8 @@ impl App {
         ui.add_space(20.0);
 
         if let Some(cat) = self.category {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-                for a in CATALOG.iter().filter(|a| a.category == cat) {
-                    self.card(ui, a, actions);
-                }
-            });
+            let apps: Vec<_> = CATALOG.iter().filter(|a| a.category == cat).collect();
+            self.small_cards(ui, &apps, usize::MAX >> 8, actions);
             return;
         }
 
@@ -1656,7 +1466,7 @@ impl App {
     fn library(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let t = self.t;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Library").font(semi(28.0)).color(t.text));
+            ui.label(egui::RichText::new("Library").font(semi(32.0)).color(t.text));
             ui.add_space(6.0);
             ui.label(egui::RichText::new(format!("{} apps", self.installed.len())).size(14.0).color(t.faint));
         });
@@ -1699,7 +1509,7 @@ impl App {
                 (true, false) => pkg.id.clone(),
                 (false, false) => format!("{}   ·   {}", pkg.version, pkg.id),
             };
-            let (resp, right) = self.row(ui, i, &pkg.name, &pkg.id, &sub);
+            let (resp, right) = self.row(ui, i, &pkg.name, self.logo_id(pkg), &sub);
             let b1 = Rect::from_min_size(pos2(right.right() - 108.0, right.center().y - 16.0), vec2(108.0, 32.0));
             if !self.row_buttons(ui, b1, pkg, actions) && resp.clicked() {
                 actions.push(Action::Open(AppRef::from_package(pkg)));
@@ -1711,7 +1521,7 @@ impl App {
         let t = self.t;
         let w = ui.available_width();
         let (head, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-        ui.painter().text(head.left_center(), Align2::LEFT_CENTER, "Updates", semi(28.0), t.text);
+        ui.painter().text(head.left_center(), Align2::LEFT_CENTER, "Updates", semi(32.0), t.text);
         let b_all = Rect::from_min_size(pos2(head.right() - 120.0, head.center().y - 16.0), vec2(120.0, 32.0));
         let b_chk = b_all.translate(vec2(-158.0, 0.0)).with_max_x(b_all.left() - 8.0);
         if !self.updates.is_empty() {
@@ -1814,194 +1624,7 @@ impl App {
         }
     }
 
-    fn detail(&self, ui: &mut Ui, a: &AppRef, actions: &mut Vec<Action>) {
-        let t = self.t;
-        let key = a.id.to_lowercase();
-        let info = self.details.get(&key);
-        let get = |k: &str| -> Option<String> {
-            match info {
-                Some(Ok(v)) => v
-                    .iter()
-                    .find(|(a, _)| a.eq_ignore_ascii_case(k))
-                    .map(|(_, b)| b.clone())
-                    .filter(|s| !s.is_empty()),
-                _ => None,
-            }
-        };
-        let cat = catalog::find(&a.id);
-        let publisher = get("Publisher").unwrap_or_else(|| a.publisher.clone());
-        let wide = ui.available_width() > 820.0;
-
-        let left = |ui: &mut Ui, actions: &mut Vec<Action>| {
-            card_frame(&t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let (tr, _) = ui.allocate_exact_size(vec2(112.0, 112.0), Sense::hover());
-                self.icon(ui, tr, &a.name, &a.id);
-                ui.add_space(14.0);
-                ui.add(egui::Label::new(egui::RichText::new(&a.name).font(semi(26.0)).color(t.text)).wrap());
-                if !publisher.is_empty() {
-                    ui.label(egui::RichText::new(&publisher).size(14.0).color(t.link));
-                }
-                if let Some(c) = cat {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(format!("{}  ·  {}", c.category.short(), c.blurb)).size(13.0).color(t.faint));
-                }
-                ui.add_space(18.0);
-                let w = ui.available_width();
-                let (r, _) = ui.allocate_exact_size(vec2(w, 38.0), Sense::hover());
-                let t = &t;
-                match self.state_for(&a.id) {
-                    BtnState::Install => {
-                        if btn(ui, r, "d-in", "Install", Kind::Accent, t) {
-                            actions.push(Action::Run(Verb::Install, a.package()));
-                        }
-                    }
-                    BtnState::Update => {
-                        if btn(ui, r, "d-up", "Update", Kind::Accent, t) {
-                            actions.push(Action::Run(Verb::Upgrade, a.package()));
-                        }
-                    }
-                    BtnState::Installed => {
-                        btn(ui, r, "d-ok", &format!("{}  Installed", icon::CHECK), Kind::Disabled, t);
-                    }
-                    BtnState::Busy(_) => {
-                        self.busy_ui(ui, r, &a.id, t, actions);
-                    }
-                }
-                let t = *t;
-                let st = self.state_for(&a.id);
-                if matches!(st, BtnState::Installed | BtnState::Update) {
-                    ui.add_space(4.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
-                    if btn(ui, r, "d-un", &format!("{}  Uninstall", icon::DELETE), Kind::Standard, &t) {
-                        actions.push(Action::AskUninstall(a.package()));
-                    }
-                }
-                if let Some(home) = get("Homepage") {
-                    ui.add_space(4.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
-                    if btn(ui, r, "d-web", &format!("{}  Website", icon::LINK), Kind::Standard, &t) {
-                        sys::open_url(&home);
-                    }
-                }
-                // Paid apps and purchases happen in the Microsoft Store itself.
-                if a.source.eq_ignore_ascii_case("msstore") {
-                    ui.add_space(4.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
-                    if btn(ui, r, "d-store", &format!("{}  Open in Microsoft Store", icon::LINK), Kind::Standard, &t) {
-                        sys::open_store(&a.id);
-                    }
-                }
-            });
-        };
-
-        let right = |ui: &mut Ui| match info {
-            None => loading(ui, &t, "Loading details…"),
-            Some(Err(e)) => {
-                card_frame(&t).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new(e).size(14.0).color(t.weak));
-                });
-            }
-            Some(Ok(_)) => {
-                if let Some(desc) = get("Description").or_else(|| get("Short Description")) {
-                    card_frame(&t).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(egui::RichText::new("Description").font(semi(17.0)).color(t.text));
-                        ui.add_space(8.0);
-                        ui.add(egui::Label::new(egui::RichText::new(desc).size(14.0).color(t.weak)).wrap());
-                    });
-                    ui.add_space(12.0);
-                }
-                card_frame(&t).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new("Additional information").font(semi(17.0)).color(t.text));
-                    ui.add_space(10.0);
-                    egui::Grid::new("facts").num_columns(2).spacing(vec2(36.0, 10.0)).show(ui, |ui| {
-                        let mut fact = |k: &str, v: String| {
-                            ui.label(egui::RichText::new(k).size(13.5).color(t.faint));
-                            ui.add(egui::Label::new(egui::RichText::new(v).size(13.5).color(t.text)).wrap());
-                            ui.end_row();
-                        };
-                        for k in ["Version", "Publisher", "Author", "License", "Homepage", "Release Date"] {
-                            if let Some(v) = get(k) {
-                                fact(k, v);
-                            }
-                        }
-                        fact("Package ID", a.id.clone());
-                        let src = if a.source == "msstore" { "Microsoft Store catalog" } else { "winget" };
-                        fact("Source", src.into());
-                    });
-                });
-            }
-        };
-
-        if wide {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(300.0);
-                    left(ui, actions);
-                });
-                ui.add_space(14.0);
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
-                    right(ui);
-                });
-            });
-        } else {
-            left(ui, actions);
-            ui.add_space(12.0);
-            right(ui);
-        }
-    }
-
     // ---------- pieces ----------
-
-    /// A store card: tile, name, publisher, short text; click to open the app's page.
-    fn card(&self, ui: &mut Ui, a: &CatalogApp, actions: &mut Vec<Action>) {
-        let t = self.t;
-        let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H), Sense::click());
-        if !ui.is_rect_visible(rect) {
-            return;
-        }
-        let fill = if resp.is_pointer_button_down_on() {
-            t.layer
-        } else if resp.hovered() {
-            t.card_hover
-        } else {
-            t.card
-        };
-        ui.painter().rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
-        let inner = rect.shrink(16.0);
-        let tr = Rect::from_min_size(inner.min, vec2(64.0, 64.0));
-        self.icon(ui, tr, a.name, a.id);
-        let w = inner.width();
-        let mut y = tr.bottom() + 16.0;
-        y += text_at(ui, pos2(inner.min.x, y), a.name, semi(14.5), t.text, w, 1) + 2.0;
-        text_at(ui, pos2(inner.min.x, y), a.blurb, reg(12.5), t.faint, w, 2);
-        // Bottom line: what state the app is in.
-        let by = inner.bottom() - 8.0;
-        match self.state_for(a.id) {
-            BtnState::Installed => {
-                ui.painter().text(pos2(inner.min.x, by), Align2::LEFT_CENTER, format!("{}  Installed", icon::CHECK), reg(12.0), t.weak);
-            }
-            BtnState::Update => {
-                ui.painter().text(pos2(inner.min.x, by), Align2::LEFT_CENTER, "Update available", reg(12.0), t.link);
-            }
-            BtnState::Busy(_) => {
-                let area = Rect::from_min_max(pos2(inner.min.x, by - 14.0), pos2(inner.max.x, by + 14.0));
-                if self.busy_ui(ui, area, a.id, &t, actions) {
-                    return;
-                }
-            }
-            BtnState::Install => {
-                ui.painter().text(pos2(inner.min.x, by), Align2::LEFT_CENTER, a.category.short(), reg(12.0), t.faint);
-            }
-        }
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            actions.push(Action::Open(AppRef::from_catalog(a)));
-        }
-    }
 
     /// One list row: tile, name and a sub line. Returns the row's response and its inner
     /// rect, so the caller can put buttons on the right.
@@ -2011,14 +1634,14 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click());
         if ui.is_rect_visible(rect) {
             if resp.hovered() {
-                ui.painter().rect_filled(rect.shrink(3.0), CornerRadius::same(5), t.card_hover);
+                ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(13), t.card_hover);
             }
             if i > 0 {
                 ui.painter().hline(rect.x_range().shrink(16.0), rect.top(), Stroke::new(1.0_f32, t.divider));
             }
             let inner = rect.shrink2(vec2(16.0, 0.0));
             let tr = Rect::from_center_size(pos2(inner.left() + 20.0, inner.center().y), vec2(40.0, 40.0));
-            self.icon(ui, tr, name, id);
+            self.tile(ui, tr, name, id, false);
             let tx = tr.right() + 14.0;
             let tw = (inner.right() - tx - 250.0).max(80.0);
             text_at(ui, pos2(tx, inner.center().y - 19.0), name, semi(14.5), t.text, tw, 1);
@@ -2040,11 +1663,16 @@ impl App {
                 return self.busy_ui(ui, wide, id, &t, actions);
             }
             BtnState::Install => {
-                btn(ui, b, ("i", id), "Install", Kind::Accent, &t).then(|| Action::Run(Verb::Install, pkg.clone()))
+                btn(ui, b, ("i", id), "Get", Kind::Standard, &t).then(|| Action::Run(Verb::Install, pkg.clone()))
             }
-            BtnState::Installed => uninstall(b).then(|| Action::AskUninstall(pkg.clone())),
+            BtnState::Installed => match self.openable.get(&id.to_lowercase()) {
+                Some(app) if btn(ui, b.translate(vec2(-116.0, 0.0)), ("o", id), "Open", Kind::Standard, &t) => {
+                    Some(Action::Launch(app.clone()))
+                }
+                _ => uninstall(b).then(|| Action::AskUninstall(pkg.clone())),
+            },
             BtnState::Update => {
-                if btn(ui, b.translate(vec2(-116.0, 0.0)), ("u", id), "Update", Kind::Accent, &t) {
+                if btn(ui, b.translate(vec2(-116.0, 0.0)), ("u", id), "Update", Kind::Standard, &t) {
                     Some(Action::Run(Verb::Upgrade, pkg.clone()))
                 } else {
                     uninstall(b).then(|| Action::AskUninstall(pkg.clone()))
@@ -2105,7 +1733,7 @@ impl App {
         let t = self.t;
         let mut close = false;
         let r = egui::Modal::new(egui::Id::new("uninstall"))
-            .frame(egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0_f32, t.stroke)).corner_radius(8).inner_margin(Margin::same(24)))
+            .frame(egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0_f32, t.stroke)).corner_radius(22).inner_margin(Margin::same(24)))
             .show(ctx, |ui| {
                 ui.set_width(360.0);
                 ui.label(egui::RichText::new("Uninstall this app?").font(semi(20.0)).color(t.text));
@@ -2128,6 +1756,11 @@ impl App {
             self.confirm_uninstall = None;
         }
     }
+}
+
+/// Whether `p` is the app `a`, installed without winget.
+fn is_foreign(p: &Package, a: &CatalogApp) -> bool {
+    (p.id.starts_with("ARP\\") || p.id.starts_with("MSIX\\")) && sys::plain_name(&p.name) == sys::plain_name(a.name)
 }
 
 fn settings_file() -> Option<std::path::PathBuf> {
@@ -2225,55 +1858,10 @@ fn busy_text(job: &Job) -> (String, Option<f32>) {
 fn icon_btn(ui: &Ui, rect: Rect, salt: impl std::hash::Hash, glyph: &str, tip: &str, t: &T) -> bool {
     let r = ui.interact(rect, ui.id().with(("icon", salt)), Sense::click());
     if r.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), t.divider);
+        ui.painter().rect_filled(rect, CornerRadius::same(15), t.divider);
     }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, reg(13.0), t.weak);
     r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
-}
-
-/// White-on-color button used on the hero banner.
-fn hero_btn(ui: &Ui, rect: Rect, salt: impl std::hash::Hash, label: &str, primary: bool) -> bool {
-    let r = ui.interact(rect, ui.id().with(salt), Sense::click());
-    let (fill, text) = if primary {
-        (if r.hovered() { Color32::from_white_alpha(230) } else { Color32::WHITE }, Color32::from_rgb(20, 20, 20))
-    } else {
-        (Color32::from_white_alpha(if r.hovered() { 60 } else { 38 }), Color32::WHITE)
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, semi(13.5), text);
-    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-/// Navigation item in the compact rail: icon on top, small label below.
-fn rail_item(ui: &mut Ui, t: &T, ic: &str, label: &str, selected: bool, badge: usize) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
-    ui.add_space(2.0);
-    let bg = if selected {
-        Some(t.card)
-    } else if resp.hovered() {
-        Some(mix(t.window, t.card_hover, 0.7))
-    } else {
-        None
-    };
-    if let Some(bg) = bg {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-    }
-    if selected {
-        let pill = Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(3.0, 16.0));
-        ui.painter().rect_filled(pill, CornerRadius::same(2), t.link);
-    }
-    let icon_c = pos2(rect.center().x, rect.top() + 21.0);
-    let color = if selected { t.text } else { t.weak };
-    ui.painter().text(icon_c, Align2::CENTER_CENTER, ic, reg(18.0), if selected { t.link } else { color });
-    ui.painter().text(pos2(rect.center().x, rect.top() + 43.0), Align2::CENTER_CENTER, label, if selected { semi(11.0) } else { reg(11.0) }, color);
-    if badge > 0 {
-        let txt = if badge > 99 { "99+".to_string() } else { badge.to_string() };
-        let bw = (10.0 + 6.5 * txt.len() as f32).max(18.0);
-        let b = Rect::from_center_size(pos2(icon_c.x + 13.0, icon_c.y - 8.0), vec2(bw, 16.0));
-        ui.painter().rect_filled(b, CornerRadius::same(8), t.accent);
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, txt, semi(10.0), t.on_accent);
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn chip(ui: &mut Ui, t: &T, label: &str, on: bool) -> bool {
@@ -2290,7 +1878,7 @@ fn card_frame(t: &T) -> egui::Frame {
     egui::Frame::new()
         .fill(t.card)
         .stroke(Stroke::new(1.0_f32, t.stroke))
-        .corner_radius(8)
+        .corner_radius(20)
         .inner_margin(Margin::same(22))
 }
 
@@ -2308,7 +1896,7 @@ fn list_box(ui: &mut Ui, t: &T, n: usize, mut row: impl FnMut(&mut Ui, usize)) -
     // Only the part on screen: the whole catalog would be a million pixels tall.
     let shown = full.intersect(clip.expand2(vec2(0.0, 40.0)));
     if shown.is_positive() {
-        ui.painter().rect(shown, CornerRadius::same(8), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
+        ui.painter().rect(shown, CornerRadius::same(18), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
     }
     let first = (((clip.top() - top) / ROW_H).floor().max(0.0) as usize).min(n);
     let last = ((((clip.bottom() - top) / ROW_H).ceil().max(0.0) as usize) + 1).clamp(first, n);
@@ -2360,6 +1948,9 @@ impl egui_software_backend::App for Window {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--start-menu") {
+        return sys::print_start_menu();
+    }
     if let Some(i) = args.iter().position(|a| a == "--bench") {
         let out = args.get(i + 1).cloned().unwrap_or_else(|| "bench.txt".into());
         let _ = std::fs::write(out, shots::bench());
@@ -2376,6 +1967,12 @@ fn main() {
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([800.0, 520.0])
         .with_icon(Arc::new(sys::app_icon()));
+    // For measuring memory without a window in the way.
+    let viewport = if std::env::var_os("RC_OFFSCREEN").is_some() {
+        viewport.with_position([-9000.0, 0.0]).with_active(false).with_taskbar(false)
+    } else {
+        viewport
+    };
     let settings = egui_software_backend::SoftwareBackendAppConfiguration::new()
         .viewport_builder(viewport)
         // Draw straight to the window: faster when scrolling, and no extra copies in memory.

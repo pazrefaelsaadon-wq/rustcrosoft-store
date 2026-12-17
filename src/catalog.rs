@@ -110,13 +110,14 @@ pub const CATALOG: &[CatalogApp] = &[
     app("Rufus.Rufus", "Rufus", "Pete Batard", "Make bootable USB drives", Utilities),
 ];
 
-/// Apps that take turns in the big banner on Home.
+/// Apps that take turns on the stage on Home. Each has a sharp logo in assets/icons-big.
 pub const FEATURED: &[&str] = &[
-    "OBSProject.OBSStudio",
     "Valve.Steam",
-    "Microsoft.PowerToys",
-    "KDE.Krita",
-    "voidtools.Everything",
+    "Discord.Discord",
+    "Mojang.MinecraftLauncher",
+    "Mozilla.Firefox",
+    "OBSProject.OBSStudio",
+    "BlenderFoundation.Blender",
 ];
 
 pub fn find(id: &str) -> Option<&'static CatalogApp> {

@@ -113,7 +113,6 @@ pub mod icon {
     pub const INFO: &str = "\u{E946}";
     pub const THEME: &str = "\u{E790}";
     pub const WARNING: &str = "\u{E7BA}";
-    pub const CHEVRON: &str = "\u{E76C}";
     pub const ARROW: &str = "\u{E72A}";
     pub const PAUSE: &str = "\u{E769}";
     pub const PLAY: &str = "\u{E768}";
@@ -135,6 +134,12 @@ mod win {
     #[link(name = "dwmapi")]
     extern "system" {
         pub fn DwmFlush() -> i32;
+        pub fn DwmSetWindowAttribute(window: isize, what: u32, value: *const u32, len: u32) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn GetActiveWindow() -> isize;
     }
 
     #[link(name = "advapi32")]
@@ -175,6 +180,20 @@ pub fn wait_for_screen() {
     }
 }
 
+/// Gives the window's title bar the color of the page (Windows 11; older ones ignore it).
+pub fn color_title_bar(c: egui::Color32, light: bool) {
+    const DARK: u32 = 20;
+    const CAPTION: u32 = 35;
+    let color = u32::from_le_bytes([c.r(), c.g(), c.b(), 0]);
+    unsafe {
+        let window = win::GetActiveWindow();
+        if window != 0 {
+            win::DwmSetWindowAttribute(window, DARK, &(!light as u32), 4);
+            win::DwmSetWindowAttribute(window, CAPTION, &color, 4);
+        }
+    }
+}
+
 /// True when Windows is set to light mode for apps.
 pub fn windows_prefers_light() -> bool {
     #[cfg(windows)]
@@ -198,59 +217,6 @@ pub fn windows_prefers_light() -> bool {
     }
     #[allow(unreachable_code)]
     false
-}
-
-#[cfg(windows)]
-fn read_reg_binary(key: &str, value: &str, out: &mut [u8]) -> bool {
-    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
-    const RRF_RT_REG_BINARY: u32 = 0x08;
-    let key = win::wide(key);
-    let val = win::wide(value);
-    let mut len = out.len() as u32;
-    let r = unsafe {
-        win::RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            val.as_ptr(),
-            RRF_RT_REG_BINARY,
-            std::ptr::null_mut(),
-            out.as_mut_ptr() as *mut _,
-            &mut len,
-        )
-    };
-    r == 0 && len as usize == out.len()
-}
-
-/// The user's Windows accent color, as Windows 11 apps use it:
-/// a light shade with dark text in dark mode, a deeper shade with white text in light mode.
-/// Returns (fill, text on fill, link/selection color).
-pub fn accent(light: bool) -> (egui::Color32, egui::Color32, egui::Color32) {
-    use egui::Color32;
-    // Fallback: the default Windows blue.
-    let mut pal: [[u8; 3]; 7] = [
-        [0x99, 0xEB, 0xFF],
-        [0x4C, 0xC2, 0xFF],
-        [0x00, 0x91, 0xF8],
-        [0x00, 0x78, 0xD4],
-        [0x00, 0x67, 0xC0],
-        [0x00, 0x3E, 0x92],
-        [0x00, 0x1A, 0x68],
-    ];
-    #[cfg(windows)]
-    {
-        let mut raw = [0u8; 32];
-        if read_reg_binary("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", "AccentPalette", &mut raw) {
-            for (i, c) in pal.iter_mut().enumerate() {
-                *c = [raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2]];
-            }
-        }
-    }
-    let c = |i: usize| Color32::from_rgb(pal[i][0], pal[i][1], pal[i][2]);
-    if light {
-        (c(4), Color32::WHITE, c(4))
-    } else {
-        (c(1), Color32::BLACK, c(1))
-    }
 }
 
 /// Opens a web link in the default browser. Only http(s) links are allowed.
@@ -283,4 +249,122 @@ pub fn app_icon() -> egui::IconData {
     let [w, h] = img.size;
     let rgba = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
     egui::IconData { rgba, width: w as u32, height: h as u32 }
+}
+
+// ---------- opening installed apps ----------
+
+/// `--start-menu`: prints every app in the Start menu as "name <tab> what to start".
+/// Runs as a short-lived process of its own, because it loads a lot of Windows.
+pub fn print_start_menu() {
+    use std::io::Write;
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    let mut out = String::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(folder) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else { return };
+        let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return };
+        loop {
+            let mut one = [None];
+            if items.Next(&mut one, None).is_err() {
+                break;
+            }
+            let [Some(item)] = one else { break };
+            let text = |kind| {
+                let p = item.GetDisplayName(kind).ok()?;
+                let s = p.to_string().ok();
+                CoTaskMemFree(Some(p.0 as _));
+                s
+            };
+            if let (Some(name), Some(app)) = (text(SIGDN_NORMALDISPLAY), text(SIGDN_PARENTRELATIVEPARSING)) {
+                out.push_str(&format!("{name}\t{app}\n"));
+            }
+        }
+    }
+    let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+/// Every app in the Start menu: its name, and what to start.
+pub fn start_menu() -> Vec<(String, String)> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    let Ok(out) = std::process::Command::new(exe).arg("--start-menu").creation_flags(NO_WINDOW).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        // Links to web pages and help files are in the Start menu too.
+        .filter(|(_, app)| !app.contains("://"))
+        .map(|(n, a)| (n.to_string(), a.to_string()))
+        .collect()
+}
+
+/// An app's name without its version, "(x64)" and the like.
+pub fn plain_name(name: &str) -> String {
+    let name = name.to_lowercase();
+    let name = name.split(" (").next().unwrap_or("");
+    name.split_whitespace()
+        .filter(|w| !matches!(*w, "x64" | "x86" | "64-bit" | "32-bit" | "version" | "-"))
+        .filter(|w| !(w.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) && w.contains('.')))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Finds the Start menu entry of each installed app (lowercase id, what to start). Only a
+/// clear match counts: better no Open button than one that opens the wrong app.
+pub fn match_apps<'a>(
+    installed: impl Iterator<Item = (&'a str, &'a str)>,
+    menu: &[(String, String)],
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if menu.is_empty() {
+        return out;
+    }
+    let plain: Vec<String> = menu.iter().map(|(n, _)| plain_name(n)).collect();
+    for (id, name) in installed {
+        let exact = menu.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, a)| a);
+        let found = exact.or_else(|| {
+            let want = plain_name(name);
+            // "Mozilla Firefox" is called "Firefox" in the Start menu.
+            let short = ["mozilla ", "microsoft ", "google "].iter().find_map(|m| want.strip_prefix(m));
+            let mut hits = (0..menu.len()).filter(|&i| !want.is_empty() && (plain[i] == want || Some(plain[i].as_str()) == short));
+            let first = hits.next()?;
+            hits.all(|i| menu[i].1 == menu[first].1).then(|| &menu[first].1)
+        });
+        if let Some(app) = found {
+            out.insert(id.to_lowercase(), app.clone());
+        }
+    }
+    out
+}
+
+/// Starts an app from the Start menu.
+pub fn launch(app: &str) {
+    if app.contains('"') {
+        return;
+    }
+    let _ = std::process::Command::new("explorer.exe").arg(format!("shell:AppsFolder\\{app}")).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finds_start_menu_apps() {
+        let menu: Vec<(String, String)> = [
+            ("Discord", "d"), ("Firefox", "f"), ("Visual Studio Code", "c"), ("7-Zip File Manager", "z"),
+            ("Python 3.12 (64-bit)", "p12"), ("Python 3.13 (64-bit)", "p13"), ("VLC media player", "v"),
+        ].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let apps = [
+            ("Discord.Discord", "Discord"), ("Mozilla.Firefox", "Mozilla Firefox (x64 en-US)"), ("VSC", "Microsoft Visual Studio Code (User)"),
+            ("7zip.7zip", "7-Zip 24.08 (x64)"), ("Py", "Python 3.11.2 (64-bit)"), ("VLC", "VLC media player"),
+        ];
+        let m = super::match_apps(apps.into_iter(), &menu);
+        assert_eq!(m.get("discord.discord").unwrap(), "d");
+        assert_eq!(m.get("mozilla.firefox").unwrap(), "f");
+        assert_eq!(m.get("vsc").unwrap(), "c");
+        assert_eq!(m.get("vlc").unwrap(), "v");
+        assert!(m.get("7zip.7zip").is_none()); // not called the same
+        assert!(m.get("py").is_none()); // two different Pythons
+    }
 }

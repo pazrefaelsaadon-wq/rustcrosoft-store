@@ -6,6 +6,7 @@ use crate::{
     egui_texture::EguiTexture,
     raster::{
         bary::SingleStepper,
+        glow,
         span::{calc_row_span, step_rcp},
     },
     render::DrawInfo,
@@ -61,6 +62,7 @@ fn draw_tri_impl<
         Default::default()
     };
 
+    let is_glow = vert_uvs_vary && glow::is_glow(texture);
     let max_cols = ss_max.x - ss_min.x;
 
     for ss_y in ss_min.y..ss_max.y {
@@ -82,7 +84,16 @@ fn draw_tri_impl<
             let ss_start = (ss_min.x + start) as usize;
             let ss_end = (ss_min.x + end) as usize;
 
-            if alpha_blend && !vert_uvs_vary {
+            if is_glow && !vert_col_vary {
+                glow::span(
+                    buffer.get_mut_span(ss_start, ss_end, ss_y as usize),
+                    vert_uv_stepper.attr,
+                    vert_uv_stepper.step_x,
+                    draw.const_vert_color_u8x4,
+                    ss_start,
+                    ss_y as usize,
+                );
+            } else if alpha_blend && !vert_uvs_vary {
                 let dst = buffer.get_mut_span(ss_start, ss_end, ss_y as usize);
                 if vert_col_vary {
                     simd_impl.egui_blend_u8_slice_one_src_tinted_fn(
@@ -100,7 +111,9 @@ fn draw_tri_impl<
             } else {
                 for ss_x in ss_start..ss_end {
                     let src = if vert_uvs_vary || vert_col_vary {
-                        let tex_color = if vert_uvs_vary {
+                        let tex_color = if is_glow {
+                            glow::sample(vert_uv_stepper.attr)
+                        } else if vert_uvs_vary {
                             texture.sample_bilinear(vert_uv_stepper.attr)
                         } else {
                             draw.const_tex_color_u8x4

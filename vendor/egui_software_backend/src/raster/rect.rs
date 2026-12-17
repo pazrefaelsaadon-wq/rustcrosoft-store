@@ -1,7 +1,7 @@
 use constify::constify;
 use egui::{Vec2, vec2};
 
-use crate::{BufferMutRef, color::SelectedImpl, egui_texture::EguiTexture, render::DrawInfo};
+use crate::{BufferMutRef, color::SelectedImpl, egui_texture::EguiTexture, raster::glow, render::DrawInfo};
 
 #[constify]
 pub fn draw_rect(
@@ -76,6 +76,16 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
         let uv_step = (max_uv - min_uv) / (tri_max - tri_min);
         min_uv += uv_step * (vec2(min_x as f32, min_y as f32) - tri_min).max(Vec2::ZERO); // Offset to account for clip
         min_uv += uv_step * 0.5; // Raster at pixel centers
+
+        if glow::is_glow(texture) {
+            let mut uv = min_uv;
+            for y in min_y..max_y {
+                let row = buffer.get_mut_span(min_x, max_x, y);
+                glow::span(row, uv, vec2(uv_step.x, 0.0), draw.const_vert_color_u8x4, min_x, y);
+                uv.y += uv_step.y;
+            }
+            return;
+        }
 
         let ts_min = min_uv * texture.fsize;
         let ts_max = max_uv * texture.fsize;
