@@ -358,7 +358,10 @@ enum Action {
     UpdateSelf,
     /// Small cards (true) or a list.
     SetCards(bool),
-    SetAutoUpdate(bool),
+    /// Install new versions of Rustcrosoft Store by itself.
+    SetAutoUpdateSelf(bool),
+    /// Install updates of installed apps by themselves.
+    SetAutoUpdateApps(bool),
 }
 
 pub struct App {
@@ -373,8 +376,10 @@ pub struct App {
     theme_choice: Option<bool>,
     /// Apps shown as small cards (true) or as a list, on the Apps page.
     cards: bool,
-    /// Install updates of apps, and of Rustcrosoft Store itself, without being asked.
-    auto_update: bool,
+    /// Install new versions of Rustcrosoft Store without being asked.
+    auto_update_self: bool,
+    /// Install updates of installed apps without being asked.
+    auto_update_apps: bool,
     t: T,
 
     pub query: String,
@@ -490,7 +495,8 @@ impl App {
             light,
             theme_choice,
             cards: setting("view").as_deref() != Some("list"),
-            auto_update: setting("auto-update").as_deref() == Some("on"),
+            auto_update_self: auto_setting("auto-update-store"),
+            auto_update_apps: auto_setting("auto-update-apps"),
             self_check_failed: false,
             t: theme(light),
             query: String::new(),
@@ -837,18 +843,23 @@ impl App {
         }
     }
 
-    /// With automatic updates on: updates every app that has one, and installs a new
-    /// Rustcrosoft Store once nothing else is being installed (it restarts the window).
+    /// Updates every app that has an update, and Rustcrosoft Store itself, as far as each
+    /// is switched on in Settings.
     fn update_automatically(&mut self) {
-        if !self.auto_update {
-            return;
-        }
-        for p in self.updates.clone() {
-            if self.state_for(&p.id) == BtnState::Update {
-                self.start(Verb::Upgrade, p);
+        if self.auto_update_apps {
+            for p in self.updates.clone() {
+                if self.state_for(&p.id) == BtnState::Update {
+                    self.start(Verb::Upgrade, p);
+                }
             }
         }
-        if matches!(self.self_update, SelfUpdate::Available(_)) && self.busy.is_empty() {
+        self.update_self_when_idle();
+    }
+
+    /// Installs a new Rustcrosoft Store, if that's switched on and nothing else is being
+    /// installed (the window closes and reopens).
+    fn update_self_when_idle(&mut self) {
+        if self.auto_update_self && matches!(self.self_update, SelfUpdate::Available(_)) && self.busy.is_empty() {
             self.apply(vec![Action::UpdateSelf]);
         }
     }
@@ -1163,6 +1174,8 @@ impl App {
                 Msg::ActionDone { id, name, verb, outcome } => {
                     let key = id.to_lowercase();
                     self.busy.remove(&key);
+                    // A new Rustcrosoft Store that waited for this install can go now.
+                    self.update_self_when_idle();
                     match outcome {
                         Outcome::Done => {
                             let word = match verb {
@@ -1244,12 +1257,15 @@ impl App {
                     self.cards = on;
                     save_setting("view", if on { "cards" } else { "list" });
                 }
-                Action::SetAutoUpdate(on) => {
-                    self.auto_update = on;
-                    save_setting("auto-update", if on { "on" } else { "off" });
-                    if on {
-                        self.update_automatically();
-                    }
+                Action::SetAutoUpdateSelf(on) => {
+                    self.auto_update_self = on;
+                    save_setting("auto-update-store", if on { "on" } else { "off" });
+                    self.update_automatically();
+                }
+                Action::SetAutoUpdateApps(on) => {
+                    self.auto_update_apps = on;
+                    save_setting("auto-update-apps", if on { "on" } else { "off" });
+                    self.update_automatically();
                 }
                 Action::ClearLogos => {
                     icons::clear_saved();
@@ -1333,7 +1349,7 @@ impl App {
         // Coming back to the app after a few hours: look for a new version again.
         if !self.was_focused && focused && self.self_checked.elapsed() > Duration::from_secs(3 * 3600) {
             self.check_self_update();
-            if self.auto_update {
+            if self.auto_update_apps {
                 self.refresh_updates();
             }
         }
@@ -1437,9 +1453,15 @@ impl App {
             sys::open_url(&format!("https://github.com/{}", update::repo()));
         }
 
-        let at = card(ui, icon::UPDATES, "Update automatically", "Keeps your apps and Rustcrosoft Store up to date by themselves", 110.0);
-        if switch(ui, at, "set-auto", self.auto_update, &t) {
-            actions.push(Action::SetAutoUpdate(!self.auto_update));
+        ui.add_space(20.0);
+        heading(ui, "Updates");
+        let at = card(ui, icon::UPDATES, "Update Rustcrosoft Store automatically", "Installs new versions of this store by itself. The window reopens after", 110.0);
+        if switch(ui, at, "set-auto-self", self.auto_update_self, &t) {
+            actions.push(Action::SetAutoUpdateSelf(!self.auto_update_self));
+        }
+        let at = card(ui, icon::REFRESH, "Update my apps automatically", "Installs updates of the apps on this PC by themselves", 110.0);
+        if switch(ui, at, "set-auto-apps", self.auto_update_apps, &t) {
+            actions.push(Action::SetAutoUpdateApps(!self.auto_update_apps));
         }
 
         ui.add_space(20.0);
@@ -1967,6 +1989,11 @@ fn setting(name: &str) -> Option<String> {
     let text = std::fs::read_to_string(settings_file()?).ok()?;
     let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='))?;
     Some(line.trim().to_string())
+}
+
+/// An automatic-update switch. 0.4.5 had one switch for both, saved as "auto-update".
+fn auto_setting(name: &str) -> bool {
+    setting(name).or_else(|| setting("auto-update")).as_deref() == Some("on")
 }
 
 /// Saves a setting, keeping the others.
