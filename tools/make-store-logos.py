@@ -7,9 +7,9 @@ def get(i):
         try:
             p=json.load(urllib.request.urlopen(f'https://storeedgefd.dsx.mp.microsoft.com/v9.0/products/{i}?market=US&locale=en-us&deviceFamily=Windows.Desktop',timeout=20))['Payload']
             im=[x for x in p.get('Images',[]) if x['ImageType'].lower() in('logo','tile') and x.get('Width')==x.get('Height') and x.get('Url')]
-            lo=sorted([x for x in im if x['ImageType'].lower()=='logo' and x['Width']>=75],key=lambda x:x['Width'])
-            ti=sorted([x for x in im if x['Width']>=100],key=lambda x:x['Width'])
-            b=(lo or ti or im or [None])[0]
+            lo=sorted([x for x in im if x['ImageType'].lower()=='logo' and x['Width']>=150],key=lambda x:x['Width'])
+            ti=sorted([x for x in im if x['Width']>=150],key=lambda x:x['Width'])
+            b=(lo or ti or sorted(im,key=lambda x:-x['Width']) or [None])[0]
             if not b: return i,None
             return i,(re.sub('^https?://','',b['Url']),(b.get('BackgroundColor') or '').lstrip('#').lower(),b['ImageType'],b['Width'],b['Url'].split('/image/')[0])
         except Exception as e: err=e

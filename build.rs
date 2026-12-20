@@ -7,13 +7,51 @@ fn main() {
     let list = bake("ICONS", "icons") + &bake("BIG_ICONS", "icons-big");
     fs::write(Path::new(&out_dir).join("icons.rs"), list).unwrap();
 
-    // The logo as the exe's icon (taskbar, Start menu, desktop shortcut).
+    // The logo as the exe's icon (taskbar, Start menu, desktop shortcut), the program's
+    // details (name, maker, version: Windows and virus scanners look at these) and its
+    // manifest (runs without admin rights, made for Windows 10 and 11).
     println!("cargo:rerun-if-changed=assets/app.ico");
+    println!("cargo:rerun-if-changed=assets/app.manifest");
     let ico = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets").join("app.ico");
     if ico.exists() && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let rc = Path::new(&out_dir).join("app.rc");
         let path = ico.display().to_string().replace('\\', "\\\\");
-        fs::write(&rc, format!("1 ICON \"{path}\"\n")).unwrap();
+        let manifest = ico.with_file_name("app.manifest").display().to_string().replace('\\', "\\\\");
+        let v = env::var("CARGO_PKG_VERSION").unwrap();
+        let n: Vec<u32> = v.split(['.', '-']).filter_map(|p| p.parse().ok()).chain([0; 4]).take(4).collect();
+        let (a, b, c, d) = (n[0], n[1], n[2], n[3]);
+        let text = format!(
+            r#"1 ICON "{path}"
+1 24 "{manifest}"
+1 VERSIONINFO
+FILEVERSION {a},{b},{c},{d}
+PRODUCTVERSION {a},{b},{c},{d}
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Rustcrosoft"
+      VALUE "FileDescription", "Rustcrosoft Store"
+      VALUE "FileVersion", "{v}"
+      VALUE "InternalName", "rustcrosoft-store"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Rustcrosoft."
+      VALUE "OriginalFilename", "rustcrosoft-store.exe"
+      VALUE "ProductName", "Rustcrosoft Store"
+      VALUE "ProductVersion", "{v}"
+      VALUE "Comments", "An app store for Windows, built on winget. Source: https://github.com/pazrefaelsaadon-wq/rustcrosoft-store"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+        );
+        fs::write(&rc, text).unwrap();
         embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().unwrap();
     }
 }

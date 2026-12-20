@@ -82,7 +82,13 @@ pub fn decode_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
         let stream = wic.CreateStream().ok()?;
         stream.InitializeFromMemory(bytes).ok()?;
         let dec = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-        let frame = dec.GetFrame(0).ok()?;
+        // An .ico holds several sizes: take the largest.
+        let size = |i: u32| {
+            let (mut w, mut h) = (0, 0);
+            dec.GetFrame(i).and_then(|f| f.GetSize(&mut w, &mut h)).map_or(0, |_| w)
+        };
+        let best = (0..dec.GetFrameCount().ok()?.min(32)).max_by_key(|i| (size(*i), std::cmp::Reverse(*i)))?;
+        let frame = dec.GetFrame(best).ok()?;
         let rgba = wic.CreateFormatConverter().ok()?;
         rgba.Initialize(&frame, &GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
             .ok()?;
@@ -117,6 +123,8 @@ pub mod icon {
     pub const PAUSE: &str = "\u{E769}";
     pub const PLAY: &str = "\u{E768}";
     pub const CANCEL: &str = "\u{E711}";
+    pub const GRID: &str = "\u{E80A}";
+    pub const LIST: &str = "\u{E8FD}";
 }
 
 // ---------- Windows API ----------
@@ -281,6 +289,135 @@ pub fn print_start_menu() {
         }
     }
     let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+/// The icons Windows has for installed apps. Used by `--pc-icons` only.
+pub struct AppIcons {
+    /// Windows' list of installed programs: key, name, and the icon's file.
+    programs: Vec<(String, String, String)>,
+    /// What Windows shows for programs without an icon.
+    plain: Option<egui::ColorImage>,
+}
+
+impl AppIcons {
+    pub fn new(dir: &std::path::Path) -> Self {
+        use windows::Win32::System::Com::*;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let empty = dir.join("empty.exe");
+        let _ = std::fs::write(&empty, b"");
+        let plain = shell_icon(&empty.to_string_lossy());
+        let _ = std::fs::remove_file(&empty);
+        Self { programs: programs(), plain }
+    }
+
+    pub fn get(&self, id: &str, name: &str, app: &str) -> Option<egui::ColorImage> {
+        let good = |i: &egui::ColorImage| self.plain.as_ref().is_none_or(|p| p.pixels != i.pixels);
+        if !app.is_empty() {
+            if let Some(img) = shell_icon(&format!("shell:AppsFolder\\{app}")).filter(good) {
+                return Some(img);
+            }
+        }
+        // "ARP\Machine\X64\Steam": the last part is the program's key in the list.
+        let key = id.strip_prefix("ARP\\").and_then(|r| r.splitn(3, '\\').nth(2)).unwrap_or("");
+        self.programs
+            .iter()
+            .filter(|(k, n, _)| (!key.is_empty() && k.eq_ignore_ascii_case(key)) || n.eq_ignore_ascii_case(name))
+            .find_map(|(_, _, file)| shell_icon(file).filter(good))
+    }
+}
+
+/// Reads the registry's lists of installed programs.
+fn programs() -> Vec<(String, String, String)> {
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::System::Registry::*;
+    let text = |key: HKEY, name: &str| -> Option<String> {
+        let (mut buf, mut len) = ([0u16; 1024], 2048u32);
+        let to = Some(buf.as_mut_ptr() as *mut _);
+        let r = unsafe { RegGetValueW(key, PCWSTR::null(), &HSTRING::from(name), RRF_RT_REG_SZ, None, to, Some(&mut len)) };
+        r.is_ok().then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
+    };
+    let mut out = Vec::new();
+    let list_path = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+    for (root, side) in [
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+        (HKEY_CURRENT_USER, KEY_WOW64_64KEY),
+    ] {
+        unsafe {
+            let mut list = HKEY::default();
+            if RegOpenKeyExW(root, &list_path, 0, KEY_READ | side, &mut list).is_err() {
+                continue;
+            }
+            for i in 0.. {
+                let (mut name, mut len) = ([0u16; 256], 256u32);
+                if RegEnumKeyExW(list, i, PWSTR(name.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None).is_err() {
+                    break;
+                }
+                let name = String::from_utf16_lossy(&name[..len as usize]);
+                let mut key = HKEY::default();
+                if RegOpenKeyExW(list, &HSTRING::from(&name), 0, KEY_READ | side, &mut key).is_err() {
+                    continue;
+                }
+                if let (Some(shown), Some(icon)) = (text(key, "DisplayName"), text(key, "DisplayIcon")) {
+                    // Looks like: "C:\x\app.exe",0
+                    let icon = icon.trim();
+                    let file = match icon.rsplit_once(',') {
+                        Some((f, n)) if n.trim().parse::<i32>().is_ok() => f,
+                        _ => icon,
+                    };
+                    let file = file.trim().trim_matches('"').to_string();
+                    let kind = file.to_ascii_lowercase();
+                    if (kind.ends_with(".exe") || kind.ends_with(".ico")) && std::path::Path::new(&file).is_file() {
+                        out.push((name, shown, file));
+                    }
+                }
+                let _ = RegCloseKey(key);
+            }
+            let _ = RegCloseKey(list);
+        }
+    }
+    out
+}
+
+/// The large icon Windows shows for a file or a Start menu entry.
+fn shell_icon(what: &str) -> Option<egui::ColorImage> {
+    use windows::core::HSTRING;
+    use windows::Win32::{Foundation::SIZE, Graphics::Gdi::*, UI::Shell::*};
+    unsafe {
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(what), None).ok()?;
+        let bmp = item.GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let mut b = BITMAP::default();
+        GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as *mut _));
+        let (w, h) = (b.bmWidth, b.bmHeight.abs());
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (w * h * 4).max(0) as usize];
+        let dc = GetDC(None);
+        let lines = GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        ReleaseDC(None, dc);
+        let _ = DeleteObject(bmp);
+        if lines == 0 || px.is_empty() {
+            return None;
+        }
+        // Old icons have no see-through layer at all: then everything is solid.
+        let solid = px.iter().skip(3).step_by(4).all(|a| *a == 0);
+        for p in px.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            if solid {
+                p[3] = 255;
+            }
+        }
+        Some(egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px))
+    }
 }
 
 /// Every app in the Start menu: its name, and what to start.

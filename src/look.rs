@@ -123,41 +123,50 @@ impl App {
         let cache = self.icon_cache.borrow();
         let key = id.to_lowercase();
         cache
-            .get(&format!("big:{key}"))
-            .or_else(|| cache.get(&key))
+            .get(&key)
+            .or_else(|| cache.get(&format!("{}:{key}", icons::LARGE)))
+            .or_else(|| cache.get(&format!("{}:{key}", icons::COVER)))
             .filter(|l| l.tex.is_some())
             .map_or_else(|| tile_color(id), |l| l.color)
     }
 
     /// The app's logo as a neat rounded tile. Logos that fill their square are shown as they
     /// are; others sit on a tile in their own color.
-    pub(crate) fn tile(&self, ui: &Ui, rect: Rect, name: &str, id: &str, big: bool) {
+    pub(crate) fn tile(&self, ui: &Ui, rect: Rect, name: &str, id: &str, px: usize) {
         let r = CornerRadius::same((rect.width() * 0.24) as u8);
-        let Some(l) = self.logo_of(ui, id, big) else { return letter_tile(ui, rect, name, id) };
+        let Some(l) = self.logo_of(ui, id, px) else { return letter_tile(ui, rect, name, id) };
         let Some(tex) = &l.tex else { return letter_tile(ui, rect, name, id) };
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        if l.full {
+        let sharp = sharp_size(ui, tex);
+        if l.full && sharp >= rect.width() * 0.8 {
             ui.painter().add(RectShape::filled(rect, r, Color32::WHITE).with_texture(tex.id(), uv));
             return;
         }
         let back = if l.dark { Color32::from_rgb(240, 242, 248) } else { mix(l.color, NIGHT, 0.74) };
         ui.painter().rect_filled(rect, r, back);
-        ui.painter().image(tex.id(), rect.shrink(rect.width() * 0.14), uv, Color32::WHITE);
+        let size = (rect.width() * 0.72).min(sharp.max(rect.width() * 0.4));
+        ui.painter().image(tex.id(), Rect::from_center_size(rect.center(), vec2(size, size)), uv, Color32::WHITE);
     }
 
     /// The app's logo on its own, as on covers and at the top of Home.
-    fn bare(&self, ui: &Ui, rect: Rect, name: &str, id: &str, big: bool) {
-        match self.logo_of(ui, id, big) {
-            // Enlarging a tiny logo would only show its pixels.
-            Some(Logo { tex: Some(tex), .. }) if tex.size()[0] < 48 => {
-                self.tile(ui, Rect::from_center_size(rect.center(), rect.size() * 0.72), name, id, big)
-            }
-            Some(Logo { tex: Some(tex), dark: false, full, .. }) => {
+    fn bare(&self, ui: &Ui, rect: Rect, name: &str, id: &str, px: usize) {
+        let smaller = |by: f32| Rect::from_center_size(rect.center(), rect.size() * by);
+        match self.logo_of(ui, id, px) {
+            Some(Logo { tex: Some(tex), dark, full, .. }) => {
+                // Enlarging a small logo would only show its pixels.
+                let fits = (sharp_size(ui, &tex) / rect.width()).min(1.0);
+                if fits < 0.55 {
+                    return self.tile(ui, smaller(0.72), name, id, px);
+                }
+                if dark {
+                    return self.tile(ui, rect, name, id, px);
+                }
+                let rect = smaller(fits);
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 let r = if full { rect.width() * 0.2 } else { 0.0 };
                 ui.painter().add(RectShape::filled(rect, CornerRadius::same(r as u8), Color32::WHITE).with_texture(tex.id(), uv));
             }
-            _ => self.tile(ui, rect, name, id, big),
+            _ => self.tile(ui, rect, name, id, px),
         }
     }
 
@@ -411,7 +420,7 @@ impl App {
         let full = Rect::from_min_size(area.min - vec2(0.0, HEAD_H), area.size());
         let c = logo_spot(full, 0.0);
         let logo = Rect::from_center_size(pos2(c.x, c.y), vec2(size, size));
-        self.bare(ui, logo, name, id, true);
+        self.bare(ui, logo, name, id, icons::LARGE);
         let w = logo.left() - x - 24.0;
         let tint = mix(self.color_of(id), t.text, if self.light { 0.25 } else { 0.55 });
         text_at(ui, pos2(x, area.top() + 70.0), above, semi(14.0), tint, w, 1);
@@ -568,7 +577,7 @@ impl App {
         let busy = self.busy.contains_key(&a.id.to_lowercase());
         let lift = if busy { 12.0 } else { grow * 12.0 };
         let size = rect.width() * 0.485 + grow * 4.0;
-        self.bare(ui, Rect::from_center_size(art.center() - vec2(0.0, lift), vec2(size, size)), a.name, a.id, false);
+        self.bare(ui, Rect::from_center_size(art.center() - vec2(0.0, lift), vec2(size, size)), a.name, a.id, icons::COVER);
         let mut used = false;
         if busy {
             // The download, right on the cover.
@@ -592,61 +601,55 @@ impl App {
         }
     }
 
-    /// The small Get / Open / Update button, right-aligned at `at`. Returns its width.
-    fn pill(&self, ui: &Ui, at: Pos2, a: &CatalogApp, used: &mut bool, actions: &mut Vec<Action>) -> f32 {
-        let (label, act) = self.main_action(&AppRef::from_catalog(a));
-        let w = pill_w(label);
-        let r = Rect::from_min_size(pos2(at.x - w, at.y - 15.0), vec2(w, 30.0));
-        if act.is_none() {
-            ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, label, reg(12.5), self.t.faint);
-        } else if btn(ui, r, ("pill", a.id), label, Kind::Standard, &self.t) {
-            actions.extend(act);
-            *used = true;
-        }
-        w
-    }
-
     /// Small wide cards, two to four per row.
     pub(crate) fn small_cards(&self, ui: &mut Ui, apps: &[&CatalogApp], max_rows: usize, actions: &mut Vec<Action>) {
-        const GAP: f32 = 12.0;
-        const H: f32 = 70.0;
-        let t = self.t;
-        let w = ui.available_width();
-        let n = (((w + GAP) / (330.0 + GAP)) as usize).max(2);
+        let (w, n, h) = card_layout(ui.available_width());
         let cw = (w - GAP * (n - 1) as f32) / n as f32;
         // Whole rows only, when the list goes on elsewhere.
         let rows = if apps.len() >= n * max_rows { max_rows } else { apps.len().div_ceil(n) };
-        let (area, _) = ui.allocate_exact_size(vec2(w, rows as f32 * (H + GAP) - GAP), Sense::hover());
+        let (area, _) = ui.allocate_exact_size(vec2(w, rows as f32 * (h + GAP) - GAP), Sense::hover());
         for (i, a) in apps.iter().take(rows * n).enumerate() {
-            let min = area.min + vec2((i % n) as f32 * (cw + GAP), (i / n) as f32 * (H + GAP));
-            let r = Rect::from_min_size(min, vec2(cw, H));
-            if !ui.is_rect_visible(r) {
-                continue;
+            let min = area.min + vec2((i % n) as f32 * (cw + GAP), (i / n) as f32 * (h + GAP));
+            self.small_card(ui, Rect::from_min_size(min, vec2(cw, h)), a.name, a.blurb, a.id, &AppRef::from_catalog(a), actions);
+        }
+    }
+
+    /// One small card: logo, name, a line below it, and the app's button.
+    pub(crate) fn small_card(&self, ui: &Ui, r: Rect, name: &str, sub: &str, id: &str, app: &AppRef, actions: &mut Vec<Action>) {
+        if !ui.is_rect_visible(r) {
+            return;
+        }
+        let t = self.t;
+        let resp = ui.interact(r, ui.id().with(("small", id)), Sense::click());
+        let fill = if self.pointing(ui, r) { t.card_hover } else { t.card };
+        let line = if self.light { Stroke::new(1.0_f32, t.stroke) } else { Stroke::NONE };
+        ui.painter().rect(r, CornerRadius::same(16), fill, line, StrokeKind::Inside);
+        let tile = Rect::from_center_size(pos2(r.left() + 36.0, r.center().y), vec2(44.0, 44.0));
+        self.tile(ui, tile, name, id, icons::SMALL);
+        let x = tile.right() + 13.0;
+        let right = r.right() - 14.0;
+        let y = r.center().y;
+        let mut used = false;
+        if self.busy.contains_key(&id.to_lowercase()) {
+            text_at(ui, pos2(x, r.top() + 8.0), name, semi(13.5), t.text, right - x, 1);
+            let at = Rect::from_min_max(pos2(x, r.top() + 29.0), pos2(right, r.bottom() - 6.0));
+            used = self.busy_ui(ui, at, id, &t, actions);
+        } else {
+            let (label, act) = self.main_action(app);
+            let w = pill_w(label);
+            let b = Rect::from_min_size(pos2(right - w, y - 15.0), vec2(w, 30.0));
+            if act.is_none() {
+                ui.painter().text(b.right_center(), Align2::RIGHT_CENTER, label, reg(12.5), t.faint);
+            } else if btn(ui, b, ("pill", id), label, Kind::Standard, &t) {
+                actions.extend(act);
+                used = true;
             }
-            let resp = ui.interact(r, ui.id().with(("small", a.id)), Sense::click());
-            let fill = if self.pointing(ui, r) { t.card_hover } else { t.card };
-            let line = if self.light { Stroke::new(1.0_f32, t.stroke) } else { Stroke::NONE };
-            ui.painter().rect(r, CornerRadius::same(16), fill, line, StrokeKind::Inside);
-            let tile = Rect::from_center_size(pos2(r.left() + 36.0, r.center().y), vec2(44.0, 44.0));
-            self.tile(ui, tile, a.name, a.id, false);
-            let x = tile.right() + 13.0;
-            let mut used = false;
-            let right = r.right() - 14.0;
-            let busy = self.busy.contains_key(&a.id.to_lowercase());
-            let pw = if busy { 0.0 } else { self.pill(ui, pos2(right, r.center().y), a, &mut used, actions) };
-            let tw = right - x - pw - 8.0;
-            let y = r.center().y;
-            if busy {
-                text_at(ui, pos2(x, r.top() + 8.0), a.name, semi(13.5), t.text, tw, 1);
-                let at = Rect::from_min_max(pos2(x, r.top() + 29.0), pos2(right, r.bottom() - 6.0));
-                used = self.busy_ui(ui, at, a.id, &t, actions);
-            } else {
-                text_at(ui, pos2(x, y - 20.0), a.name, semi(14.5), t.text, tw, 1);
-                text_at(ui, pos2(x, y + 1.0), a.blurb, reg(12.5), t.faint, tw, 1);
-            }
-            if !used && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                actions.push(Action::Open(AppRef::from_catalog(a)));
-            }
+            let tw = right - x - w - 8.0;
+            text_at(ui, pos2(x, y - 20.0), name, semi(14.5), t.text, tw, 1);
+            text_at(ui, pos2(x, y + 1.0), sub, reg(12.5), t.faint, tw, 1);
+        }
+        if !used && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            actions.push(Action::Open(app.clone()));
         }
     }
 
@@ -780,6 +783,15 @@ impl App {
 }
 
 /// The space around a page's content.
+/// Space between small cards.
+pub const GAP: f32 = 12.0;
+
+/// For small cards across `w`: the width they take, how many fit in a row, and their height.
+pub fn card_layout(w: f32) -> (f32, usize, f32) {
+    let n = (((w + GAP) / (330.0 + GAP)) as usize).max(2);
+    (w, n, 70.0)
+}
+
 pub fn page_frame(m: f32) -> egui::Frame {
     egui::Frame::new().inner_margin(Margin { left: m as i8, right: m as i8, top: 0, bottom: 104 })
 }
@@ -795,6 +807,11 @@ fn logo_spot(full: Rect, scrolled: f32) -> Pos2 {
 
 fn featured_id(i: i64) -> &'static str {
     FEATURED[i.rem_euclid(FEATURED.len() as i64) as usize]
+}
+
+/// The largest size a picture can be drawn at and still look sharp.
+fn sharp_size(ui: &Ui, tex: &egui::TextureHandle) -> f32 {
+    tex.size()[0] as f32 / ui.ctx().pixels_per_point() * 1.4
 }
 
 /// A rounded colored square with the app's first letter, until its logo arrives and for

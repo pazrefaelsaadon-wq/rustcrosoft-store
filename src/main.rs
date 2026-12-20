@@ -270,6 +270,8 @@ enum Msg {
     Store { list: Vec<Package>, done: bool },
     /// An icon fetched by a worker (None: the app has no usable icon).
     Icon { id: String, img: Option<egui::ColorImage> },
+    /// Installed apps whose own icon was just saved.
+    PcIcons(Vec<String>),
     /// Everything in the Start menu: name, and what to start.
     StartMenu(Vec<(String, String)>),
     /// Whether a newer Rustcrosoft Store is out.
@@ -296,6 +298,16 @@ struct IconJobs {
     missing: HashSet<String>,
 }
 
+/// Splits "128:Some.App" into the size and the app; plain ids are for the small size.
+fn sized(key: &str) -> (usize, &str) {
+    key.split_once(':').and_then(|(n, id)| Some((n.parse().ok()?, id))).unwrap_or((icons::SMALL, key))
+}
+
+/// Larger logos cost more memory: keep only those on screen.
+fn drop_large(cache: &mut HashMap<String, Logo>, now: u64) {
+    cache.retain(|k, l| sized(k).0 == icons::SMALL || l.seen + 3 > now);
+}
+
 /// A logo ready to draw.
 #[derive(Clone)]
 struct Logo {
@@ -303,6 +315,9 @@ struct Logo {
     tex: Option<egui::TextureHandle>,
     /// The frame it was last drawn in.
     seen: u64,
+    /// When it arrived. An app without a logo is asked for again after a while, because the
+    /// download may just have failed.
+    since: Instant,
     /// Its main color.
     color: Color32,
     /// It fills its whole square, corners too.
@@ -315,7 +330,7 @@ impl Logo {
     fn new(ctx: &egui::Context, key: &str, id: &str, img: Option<egui::ColorImage>) -> Self {
         let (color, full, dark) = img.as_ref().map_or((tile_color(id), false, false), |i| icons::study(i, tile_color(id)));
         let tex = img.map(|img| ctx.load_texture(format!("icon-{key}"), img, egui::TextureOptions::LINEAR));
-        Self { tex, seen: ctx.cumulative_pass_nr(), color, full, dark }
+        Self { tex, since: Instant::now(), seen: ctx.cumulative_pass_nr(), color, full, dark }
     }
 }
 
@@ -341,6 +356,9 @@ enum Action {
     /// Start an installed app.
     Launch(String),
     UpdateSelf,
+    /// Small cards (true) or a list.
+    SetCards(bool),
+    SetAutoUpdate(bool),
 }
 
 pub struct App {
@@ -353,6 +371,10 @@ pub struct App {
     pub light: bool,
     /// The theme picked in Settings (None: same as Windows).
     theme_choice: Option<bool>,
+    /// Apps shown as small cards (true) or as a list, on the Apps page.
+    cards: bool,
+    /// Install updates of apps, and of Rustcrosoft Store itself, without being asked.
+    auto_update: bool,
     t: T,
 
     pub query: String,
@@ -416,6 +438,7 @@ pub struct App {
     pub store_tab: bool,
     /// Loaded logos, by lowercase id ("big:" in front for the sharp ones on the stage).
     icon_cache: std::cell::RefCell<HashMap<String, Logo>>,
+    pc_icons_asked: bool,
     /// Icons shown this frame that aren't loaded yet; handed to the workers after drawing.
     icon_want: std::cell::RefCell<Vec<String>>,
     icon_jobs: Arc<(Mutex<IconJobs>, std::sync::Condvar)>,
@@ -466,6 +489,8 @@ impl App {
             history: Vec::new(),
             light,
             theme_choice,
+            cards: setting("view").as_deref() != Some("list"),
+            auto_update: setting("auto-update").as_deref() == Some("on"),
             self_check_failed: false,
             t: theme(light),
             query: String::new(),
@@ -510,6 +535,7 @@ impl App {
             store_loading: false,
             store_tab: true,
             icon_cache: Default::default(),
+            pc_icons_asked: false,
             icon_want: Default::default(),
             icon_jobs: Default::default(),
             self_update: SelfUpdate::UpToDate,
@@ -576,8 +602,12 @@ impl App {
                     continue;
                 }
                 let id = &ids[0];
-                if let Some(img) = icons::saved(id) {
+                let (px, app) = sized(id);
+                if let Some(img) = icons::saved(app, px) {
                     send(id, img);
+                } else if px > icons::SMALL || app.contains('\\') {
+                    // Larger ones come after the small one; ids like these only exist on this PC.
+                    send(id, None);
                 } else {
                     let mut j = jobs.lock().unwrap();
                     j.working.remove(id);
@@ -694,29 +724,56 @@ impl App {
         }
     }
 
-    /// The app's logo: built in, or fetched (None until it arrives).
-    fn logo_of(&self, ui: &Ui, id: &str, big: bool) -> Option<Logo> {
-        let sharp = if big { icons::big(id) } else { None };
-        let key = if sharp.is_some() { format!("big:{}", id.to_lowercase()) } else { id.to_lowercase() };
+    /// The app's logo: built in, or fetched (None until it arrives). `px` is one of the
+    /// sizes in `icons`; until a larger one is there, the small one is returned.
+    fn logo_of(&self, ui: &Ui, id: &str, px: usize) -> Option<Logo> {
+        const AGAIN: Duration = Duration::from_secs(30);
+        let key = if px > icons::SMALL { format!("{px}:{}", id.to_lowercase()) } else { id.to_lowercase() };
+        let now = ui.ctx().cumulative_pass_nr();
+        let mut ask = true;
         if let Some(l) = self.icon_cache.borrow_mut().get_mut(&key) {
-            l.seen = ui.ctx().cumulative_pass_nr();
-            return Some(l.clone());
-        }
-        if let Some(img) = sharp.or_else(|| icons::bytes_for(id)).and_then(icons::decode) {
-            let l = Logo::new(ui.ctx(), &key, id, Some(img));
-            let mut cache = self.icon_cache.borrow_mut();
-            if sharp.is_some() {
-                // The sharp ones are big: keep only those on screen.
-                let now = l.seen;
-                cache.retain(|k, v| !k.starts_with("big:") || v.seen + 3 > now);
+            l.seen = now;
+            if l.tex.is_some() {
+                return Some(l.clone());
             }
+            ask = l.since.elapsed() > AGAIN;
+        }
+        let built_in = if px == icons::LARGE { icons::big(id) } else { None };
+        if let Some(img) = built_in.or_else(|| icons::bytes_for(id)).and_then(icons::decode) {
+            let l = Logo::new(ui.ctx(), &key, id, Some(icons::shrink(img, px)));
+            let mut cache = self.icon_cache.borrow_mut();
+            drop_large(&mut cache, now);
             cache.insert(key, l.clone());
             return Some(l);
         }
-        if !id.is_empty() && !id.contains('\\') {
+        if px > icons::SMALL {
+            let small = self.logo_of(ui, id, icons::SMALL);
+            // A small logo that came out smaller than asked for has no larger version.
+            let more = small.as_ref().and_then(|l| l.tex.as_ref()).is_some_and(|t| t.size()[0] >= icons::SMALL);
+            if ask && more {
+                self.icon_want.borrow_mut().push(format!("{px}:{id}"));
+            }
+            return small;
+        }
+        if ask && !id.is_empty() {
             self.icon_want.borrow_mut().push(id.to_string());
         }
-        None
+        self.icon_cache.borrow().get(&key).cloned()
+    }
+
+    /// Saves the icons Windows has for the installed apps, once both lists are there.
+    fn load_pc_icons(&mut self) {
+        if self.installed.is_empty() || self.start_menu.is_empty() || self.pc_icons_asked {
+            return;
+        }
+        self.pc_icons_asked = true;
+        let apps = self
+            .installed
+            .iter()
+            .filter(|p| icons::bytes_for(self.logo_id(p)).is_none())
+            .map(|p| (p.id.clone(), p.name.clone(), self.openable.get(&p.id.to_lowercase()).cloned().unwrap_or_default()))
+            .collect();
+        self.spawn(move || Msg::PcIcons(icons::from_pc(apps)));
     }
 
     pub fn set_light(&mut self, light: bool) {
@@ -761,6 +818,8 @@ impl App {
             .collect();
         self.installed_ids.extend(self.aliases.keys().cloned());
         self.match_start_menu();
+        self.pc_icons_asked = false; // there may be a new app among them
+        self.load_pc_icons();
     }
 
     /// The id whose logo to show for an installed app.
@@ -775,6 +834,22 @@ impl App {
             if let Some(app) = self.openable.get(&p.id.to_lowercase()).cloned() {
                 self.openable.insert(id.clone(), app);
             }
+        }
+    }
+
+    /// With automatic updates on: updates every app that has one, and installs a new
+    /// Rustcrosoft Store once nothing else is being installed (it restarts the window).
+    fn update_automatically(&mut self) {
+        if !self.auto_update {
+            return;
+        }
+        for p in self.updates.clone() {
+            if self.state_for(&p.id) == BtnState::Update {
+                self.start(Verb::Upgrade, p);
+            }
+        }
+        if matches!(self.self_update, SelfUpdate::Available(_)) && self.busy.is_empty() {
+            self.apply(vec![Action::UpdateSelf]);
         }
     }
 
@@ -1000,6 +1075,7 @@ impl App {
                         Ok(list) => {
                             self.set_updates(list);
                             winget::save_cache(&self.installed, &self.updates);
+                            self.update_automatically();
                         }
                         Err(e) => self.set_status(e, false),
                     }
@@ -1049,13 +1125,20 @@ impl App {
                         let old = seen[seen.len() / 2].min(now.saturating_sub(3));
                         cache.retain(|_, v| v.seen > old);
                     }
+                    drop_large(&mut cache, now);
                     let key = id.to_lowercase();
-                    let l = Logo::new(&self.ctx, &key, &id, img);
+                    let l = Logo::new(&self.ctx, &key, sized(&id).1, img);
                     cache.insert(key, l);
+                }
+                Msg::PcIcons(ids) => {
+                    // Forget what was shown for them, so the new ones are read.
+                    let ids: HashSet<String> = ids.iter().map(|id| id.to_lowercase()).collect();
+                    self.icon_cache.borrow_mut().retain(|k, _| !ids.contains(sized(k).1));
                 }
                 Msg::StartMenu(list) => {
                     self.start_menu = list;
                     self.match_start_menu();
+                    self.load_pc_icons();
                 }
                 Msg::SelfCheck(r) => {
                     self.self_check_failed = r.is_err();
@@ -1065,6 +1148,7 @@ impl App {
                             _ => SelfUpdate::UpToDate,
                         };
                     }
+                    self.update_automatically();
                 }
                 Msg::SelfUpdateFailed(e) => {
                     self.set_status(format!("{}  {e}", icon::WARNING), false);
@@ -1156,9 +1240,22 @@ impl App {
                     self.set_light(choice.unwrap_or_else(sys::windows_prefers_light));
                 }
                 Action::CheckSelf => self.check_self_update(),
+                Action::SetCards(on) => {
+                    self.cards = on;
+                    save_setting("view", if on { "cards" } else { "list" });
+                }
+                Action::SetAutoUpdate(on) => {
+                    self.auto_update = on;
+                    save_setting("auto-update", if on { "on" } else { "off" });
+                    if on {
+                        self.update_automatically();
+                    }
+                }
                 Action::ClearLogos => {
                     icons::clear_saved();
                     self.icon_cache.borrow_mut().clear();
+                    self.pc_icons_asked = false;
+                    self.load_pc_icons();
                     self.set_status(format!("{}  Saved logos cleared", icon::CHECK), true);
                 }
                 Action::SetCategory(c) => {
@@ -1236,6 +1333,9 @@ impl App {
         // Coming back to the app after a few hours: look for a new version again.
         if !self.was_focused && focused && self.self_checked.elapsed() > Duration::from_secs(3 * 3600) {
             self.check_self_update();
+            if self.auto_update {
+                self.refresh_updates();
+            }
         }
         self.was_focused = focused;
         if self.trim_due.is_some_and(|t| now >= t) {
@@ -1337,6 +1437,11 @@ impl App {
             sys::open_url(&format!("https://github.com/{}", update::repo()));
         }
 
+        let at = card(ui, icon::UPDATES, "Update automatically", "Keeps your apps and Rustcrosoft Store up to date by themselves", 110.0);
+        if switch(ui, at, "set-auto", self.auto_update, &t) {
+            actions.push(Action::SetAutoUpdate(!self.auto_update));
+        }
+
         ui.add_space(20.0);
         heading(ui, "Appearance");
         let at = card(ui, icon::THEME, "Theme", "Windows colors, or always light or dark", 270.0);
@@ -1400,6 +1505,7 @@ impl App {
             let n = self.browse.len();
             let text = if n > 0 { format!("{} apps", group_digits(n)) } else { String::new() };
             ui.label(egui::RichText::new(text).size(13.5).color(t.faint));
+            self.view_switch(ui, actions);
         });
         ui.add_space(14.0);
         if self.all.is_empty() {
@@ -1424,6 +1530,15 @@ impl App {
             return;
         }
         let at = |i: usize| self.all.get((if f.is_empty() { self.browse[i] } else { shown[i] }) as usize);
+        if self.cards {
+            let next = self.card_grid(ui, n, |ui, r, i| {
+                let e = at(i);
+                let sub = if e.version.is_empty() { e.id.to_string() } else { e.version.to_string() };
+                self.small_card(ui, r, e.name, &sub, e.id, &AppRef::from_package(&e.package()), actions);
+            });
+            self.load_ahead(next.map(|i| at(i).id));
+            return;
+        }
         let next = list_box(ui, &t, n, |ui, i| {
             let e = at(i);
             let sub = if e.version.is_empty() { e.id.to_string() } else { format!("{}   ·   {}", e.version, e.id) };
@@ -1434,6 +1549,47 @@ impl App {
             }
         });
         self.load_ahead(next.map(|i| at(i).id));
+    }
+
+    /// Two buttons at the right of the filter row: small cards, or a list.
+    fn view_switch(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let t = self.t;
+        let w = 2.0 * 40.0 + 4.0;
+        ui.add_space((ui.available_width() - w).max(0.0));
+        let (all, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+        ui.painter().rect_filled(all, CornerRadius::same(12), t.text.gamma_multiply(0.06));
+        for (i, (glyph, tip, cards)) in [(icon::GRID, "Small cards", true), (icon::LIST, "List", false)].into_iter().enumerate() {
+            let r = Rect::from_min_size(all.min + vec2(2.0 + i as f32 * 40.0, 2.0), vec2(40.0, 30.0));
+            let resp = ui.interact(r, ui.id().with(("view", i)), Sense::click());
+            let on = self.cards == cards;
+            if on {
+                ui.painter().rect_filled(r, CornerRadius::same(10), t.card);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, CornerRadius::same(10), t.text.gamma_multiply(0.06));
+            }
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, reg(15.0), if on { t.text } else { t.weak });
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() && !on {
+                actions.push(Action::SetCards(cards));
+            }
+        }
+    }
+
+    /// Lays `n` small cards out in rows, drawing only those on screen. Returns the ones
+    /// just below the screen, whose logos are worth loading next.
+    fn card_grid(&self, ui: &mut Ui, n: usize, mut card: impl FnMut(&mut Ui, Rect, usize)) -> std::ops::Range<usize> {
+        let (w, per, h) = look::card_layout(ui.available_width());
+        let rows = n.div_ceil(per);
+        let (area, _) = ui.allocate_exact_size(vec2(w, rows as f32 * (h + look::GAP) - look::GAP), Sense::hover());
+        let clip = ui.clip_rect();
+        let row_of = |y: f32| ((y - area.top()) / (h + look::GAP)).floor().max(0.0) as usize;
+        let (first, last) = (row_of(clip.top()).min(rows), (row_of(clip.bottom()) + 1).min(rows));
+        let cw = (w - look::GAP * (per - 1) as f32) / per as f32;
+        for i in first * per..(last * per).min(n) {
+            let min = area.min + vec2((i % per) as f32 * (cw + look::GAP), (i / per) as f32 * (h + look::GAP));
+            card(ui, Rect::from_min_size(min, vec2(cw, h)), i);
+        }
+        let end = (last * per).min(n);
+        end..(end + per * 3).min(n)
     }
 
     /// Microsoft Store apps.
@@ -1456,6 +1612,7 @@ impl App {
                 spinner_at(ui, r.center(), 14.0, t.link);
                 ui.label(egui::RichText::new("Finding more…").size(13.5).color(t.faint));
             }
+            self.view_switch(ui, actions);
         });
         ui.add_space(6.0);
         ui.label(
@@ -1480,6 +1637,14 @@ impl App {
             .collect();
         if shown.is_empty() {
             note(ui, &t, "No apps match that filter.");
+            return;
+        }
+        if self.cards {
+            let next = self.card_grid(ui, shown.len(), |ui, r, i| {
+                let p = &self.store[shown[i]];
+                self.small_card(ui, r, &p.name, "Microsoft Store", &p.id, &AppRef::from_package(p), actions);
+            });
+            self.load_ahead(next.map(|i| self.store[shown[i]].id.as_str()));
             return;
         }
         let next = list_box(ui, &t, shown.len(), |ui, i| {
@@ -1671,7 +1836,7 @@ impl App {
             }
             let inner = rect.shrink2(vec2(16.0, 0.0));
             let tr = Rect::from_center_size(pos2(inner.left() + 20.0, inner.center().y), vec2(40.0, 40.0));
-            self.tile(ui, tr, name, id, false);
+            self.tile(ui, tr, name, id, icons::SMALL);
             let tx = tr.right() + 14.0;
             let tw = (inner.right() - tx - 250.0).max(80.0);
             text_at(ui, pos2(tx, inner.center().y - 19.0), name, semi(14.5), t.text, tw, 1);
@@ -1797,10 +1962,32 @@ fn settings_file() -> Option<std::path::PathBuf> {
     winget::data_dir().map(|d| d.join("settings.txt"))
 }
 
-/// The saved theme: "theme=light", "theme=dark", or anything else for the Windows one.
-fn load_theme() -> Option<bool> {
+/// A saved setting from settings.txt, which holds "name=value" lines.
+fn setting(name: &str) -> Option<String> {
     let text = std::fs::read_to_string(settings_file()?).ok()?;
-    match text.lines().find_map(|l| l.strip_prefix("theme="))?.trim() {
+    let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='))?;
+    Some(line.trim().to_string())
+}
+
+/// Saves a setting, keeping the others.
+fn save_setting(name: &str, value: &str) {
+    let Some(file) = settings_file() else { return };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut text: String = old
+        .lines()
+        .filter(|l| l.split_once('=').is_some_and(|(k, _)| k != name))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    text.push_str(&format!("{name}={value}\n"));
+    let _ = std::fs::write(file, text);
+}
+
+/// The saved theme: light, dark, or (None) the Windows one.
+fn load_theme() -> Option<bool> {
+    match setting("theme")?.as_str() {
         "light" => Some(true),
         "dark" => Some(false),
         _ => None,
@@ -1808,16 +1995,12 @@ fn load_theme() -> Option<bool> {
 }
 
 fn save_theme(choice: Option<bool>) {
-    let Some(file) = settings_file() else { return };
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let word = match choice {
         Some(true) => "light",
         Some(false) => "dark",
         None => "windows",
     };
-    let _ = std::fs::write(file, format!("theme={word}\n"));
+    save_setting("theme", word);
 }
 
 fn page_key(p: &Page) -> &'static str {
@@ -1882,6 +2065,25 @@ fn busy_text(job: &Job) -> (String, Option<f32>) {
             }
         }
     }
+}
+
+/// An on/off switch, like the ones in Windows Settings, with "On" or "Off" next to it,
+/// drawn at the right end of `at`. Returns true when clicked.
+fn switch(ui: &Ui, at: Rect, salt: &str, on: bool, t: &T) -> bool {
+    let knob = Rect::from_min_size(pos2(at.right() - 44.0, at.center().y - 11.0), vec2(44.0, 22.0));
+    let hit = knob.union(Rect::from_min_size(pos2(knob.left() - 40.0, knob.top()), vec2(40.0, 22.0)));
+    let r = ui.interact(hit, ui.id().with(("switch", salt)), Sense::click());
+    let k = ui.ctx().animate_bool(r.id, on);
+    let p = ui.painter();
+    let track = if on { t.accent } else { Color32::TRANSPARENT };
+    let line = if on { Stroke::NONE } else { Stroke::new(1.5_f32, t.weak) };
+    p.rect(knob, CornerRadius::same(11), track, line, StrokeKind::Inside);
+    let x = knob.left() + 11.0 + k * 22.0;
+    let dot = if on { t.on_accent } else { t.weak };
+    p.circle_filled(pos2(x, knob.center().y), if r.hovered() { 6.5 } else { 5.5 }, dot);
+    let word = if on { "On" } else { "Off" };
+    p.text(pos2(knob.left() - 12.0, knob.center().y), Align2::RIGHT_CENTER, word, reg(14.0), t.text);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// A small square button with just an icon.
@@ -1980,6 +2182,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--start-menu") {
         return sys::print_start_menu();
+    }
+    if args.iter().any(|a| a == "--pc-icons") {
+        return icons::save_pc_icons();
     }
     if let Some(i) = args.iter().position(|a| a == "--bench") {
         let out = args.get(i + 1).cloned().unwrap_or_else(|| "bench.txt".into());
