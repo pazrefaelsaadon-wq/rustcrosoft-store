@@ -59,7 +59,7 @@ fn on_art() -> T {
         link: Color32::WHITE,
         faint: Color32::from_white_alpha(170),
         divider: Color32::from_white_alpha(60),
-        ..theme(false)
+        ..theme(false, false)
     }
 }
 
@@ -75,7 +75,7 @@ impl App {
     // ---------- colors and artwork ----------
 
     /// A soft round glow with its middle at `center`, reaching `radius`, cut to `rect`.
-    fn glow(&self, p: &Painter, rect: Rect, corner: f32, center: Pos2, radius: egui::Vec2, color: Color32) {
+    pub(crate) fn glow(&self, p: &Painter, rect: Rect, corner: f32, center: Pos2, radius: egui::Vec2, color: Color32) {
         p.add(self.glow_shape(rect, corner, center, radius, color));
     }
 
@@ -102,13 +102,13 @@ impl App {
     }
 
     /// A colorful panel: deep shade of `c`, with a glow of `c` from one corner.
-    fn art(&self, p: &Painter, rect: Rect, corner: f32, c: Color32) {
+    pub(crate) fn art(&self, p: &Painter, rect: Rect, corner: f32, c: Color32) {
         p.rect_filled(rect, CornerRadius::same(corner as u8), mix(c, NIGHT, 0.62));
         self.glow(p, rect, corner, rect.min + rect.size() * 0.1, rect.size() * 1.25, c);
     }
 
     /// The main color of an app's logo.
-    fn color_of(&self, id: &str) -> Color32 {
+    pub(crate) fn color_of(&self, id: &str) -> Color32 {
         let c = Color32::from_rgb;
         match id {
             "Valve.Steam" => return c(38, 112, 176),
@@ -133,23 +133,30 @@ impl App {
     /// The app's logo as a neat rounded tile. Logos that fill their square are shown as they
     /// are; others sit on a tile in their own color.
     pub(crate) fn tile(&self, ui: &Ui, rect: Rect, name: &str, id: &str, px: usize) {
-        let r = CornerRadius::same((rect.width() * 0.24) as u8);
-        let Some(l) = self.logo_of(ui, id, px) else { return letter_tile(ui, rect, name, id) };
-        let Some(tex) = &l.tex else { return letter_tile(ui, rect, name, id) };
+        let r = self.t.corner((rect.width() * 0.24) as u8, 4);
+        let Some(l) = self.logo_of(ui, id, px) else { return letter_tile(ui, rect, r, name, id) };
+        let Some(tex) = &l.tex else { return letter_tile(ui, rect, r, name, id) };
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let sharp = sharp_size(ui, tex);
         if l.full && sharp >= rect.width() * 0.8 {
             ui.painter().add(RectShape::filled(rect, r, Color32::WHITE).with_texture(tex.id(), uv));
             return;
         }
-        let back = if l.dark { Color32::from_rgb(240, 242, 248) } else { mix(l.color, NIGHT, 0.74) };
+        let bright = l.color.r() as u32 + l.color.g() as u32 + l.color.b() as u32 > 600;
+        let back = match (l.dark, self.t.ms) {
+            // The Microsoft Store puts logos on a plain pale or dark square.
+            (dark, true) if self.light && (dark || !bright) => Color32::from_rgb(243, 243, 243),
+            (false, true) if !self.light => Color32::from_rgb(38, 38, 38),
+            (true, _) => Color32::from_rgb(240, 242, 248),
+            _ => mix(l.color, NIGHT, 0.74),
+        };
         ui.painter().rect_filled(rect, r, back);
         let size = (rect.width() * 0.72).min(sharp.max(rect.width() * 0.4));
         ui.painter().image(tex.id(), Rect::from_center_size(rect.center(), vec2(size, size)), uv, Color32::WHITE);
     }
 
     /// The app's logo on its own, as on covers and at the top of Home.
-    fn bare(&self, ui: &Ui, rect: Rect, name: &str, id: &str, px: usize) {
+    pub(crate) fn bare(&self, ui: &Ui, rect: Rect, name: &str, id: &str, px: usize) {
         let smaller = |by: f32| Rect::from_center_size(rect.center(), rect.size() * by);
         match self.logo_of(ui, id, px) {
             Some(Logo { tex: Some(tex), dark, full, .. }) => {
@@ -274,15 +281,20 @@ impl App {
             right = box_.left() - 8.0;
         }
 
-        // Rustcrosoft Store's own update button: a grey circle when there's nothing to
-        // update, a wide one when a new version is out.
+        self.self_update_btn(ui, right, cy, actions);
+    }
+
+    /// Rustcrosoft Store's own update button, ending at `right`: a grey circle when there's
+    /// nothing to update, a wide one when a new version is out. Returns where it starts.
+    pub(crate) fn self_update_btn(&self, ui: &Ui, right: f32, cy: f32, actions: &mut Vec<Action>) -> f32 {
+        let t = self.t;
         match &self.self_update {
             SelfUpdate::Available(rel) => {
                 let r = Rect::from_min_max(pos2(right - 128.0, cy - 18.0), pos2(right, cy + 18.0));
                 if btn(ui, r, "self-update", &format!("Update to {}", rel.version), Kind::Accent, &t) {
                     actions.push(Action::UpdateSelf);
                 }
-                right = r.left() - 8.0;
+                r.left() - 8.0
             }
             SelfUpdate::Installing => {
                 let f = *self.self_progress.lock().unwrap();
@@ -291,21 +303,24 @@ impl App {
                 let bar = Rect::from_min_max(pos2(r.left() + 16.0, r.bottom() - 6.0), pos2(r.right() - 16.0, r.bottom() - 3.0));
                 ui.painter().rect_filled(bar, CornerRadius::same(2), t.divider);
                 ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * f), CornerRadius::same(2), t.link);
-                right = r.left() - 8.0;
+                r.left() - 8.0
             }
             state => {
-                let r = round(right);
+                let r = Rect::from_min_size(pos2(right - 42.0, cy - 21.0), vec2(42.0, 42.0));
                 let checking = *state == SelfUpdate::Checking;
                 let tip = if checking { "Checking for a new version…" } else { "Rustcrosoft Store is up to date" };
                 let quiet = T { weak: t.faint, ..t };
-                if round_btn(ui, r, "self-update", icon::UPDATES, tip, &quiet, false) && !checking {
+                let hit = if t.ms {
+                    ms::flat_btn(ui, r.shrink(4.0), "self-update", icon::UPDATES, tip, t.faint, &t)
+                } else {
+                    round_btn(ui, r, "self-update", icon::UPDATES, tip, &quiet, false)
+                };
+                if hit && !checking {
                     actions.push(Action::CheckSelf);
                 }
-                right = r.left() - 8.0;
+                r.left() - 8.0
             }
         }
-
-        let _ = right;
     }
 
     /// The menu floating at the bottom of the window.
@@ -374,16 +389,17 @@ impl App {
         let mut job = LayoutJob::single_section(self.status.clone(), TextFormat::simple(reg(13.5), color));
         job.wrap = TextWrapping { max_width: full.width() * 0.6, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let g = p.layout_job(job);
-        let r = Rect::from_center_size(pos2(full.center().x, full.bottom() - 104.0), g.size() + vec2(40.0, 22.0));
-        let corner = CornerRadius::same((r.height() / 2.0) as u8);
+        let up = if t.ms { 40.0 } else { 104.0 };
+        let r = Rect::from_center_size(pos2(full.center().x, full.bottom() - up), g.size() + vec2(40.0, 22.0));
+        let corner = t.corner((r.height() / 2.0) as u8, 6);
         p.rect(r, corner, t.card_hover, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
         p.galley(r.center() - g.size() / 2.0, g, color);
     }
 
     /// Whether the pointer rests on something: not while the page glides by under it, and
     /// not through the top bar.
-    fn pointing(&self, ui: &Ui, rect: Rect) -> bool {
-        let below = ui.ctx().pointer_latest_pos().is_some_and(|p| p.y > ui.ctx().content_rect().top() + HEAD_H);
+    pub(crate) fn pointing(&self, ui: &Ui, rect: Rect) -> bool {
+        let below = ui.ctx().pointer_latest_pos().is_some_and(|p| self.t.ms || p.y > ui.ctx().content_rect().top() + HEAD_H);
         self.scroll_left == 0.0 && below && ui.rect_contains_pointer(rect)
     }
 
@@ -490,7 +506,7 @@ impl App {
     }
 
     /// The one thing to do with an app now, and its button text.
-    fn main_action(&self, a: &AppRef) -> (&'static str, Option<Action>) {
+    pub(crate) fn main_action(&self, a: &AppRef) -> (&'static str, Option<Action>) {
         match self.state_for(&a.id) {
             BtnState::Install => ("Get", Some(Action::Run(Verb::Install, a.package()))),
             BtnState::Update => ("Update", Some(Action::Run(Verb::Upgrade, a.package()))),
@@ -603,7 +619,7 @@ impl App {
 
     /// Small wide cards, two to four per row.
     pub(crate) fn small_cards(&self, ui: &mut Ui, apps: &[&CatalogApp], max_rows: usize, actions: &mut Vec<Action>) {
-        let (w, n, h) = card_layout(ui.available_width());
+        let (w, n, h) = card_layout(ui.available_width(), self.t.ms);
         let cw = (w - GAP * (n - 1) as f32) / n as f32;
         // Whole rows only, when the list goes on elsewhere.
         let rows = if apps.len() >= n * max_rows { max_rows } else { apps.len().div_ceil(n) };
@@ -622,9 +638,10 @@ impl App {
         let t = self.t;
         let resp = ui.interact(r, ui.id().with(("small", id)), Sense::click());
         let fill = if self.pointing(ui, r) { t.card_hover } else { t.card };
-        let line = if self.light { Stroke::new(1.0_f32, t.stroke) } else { Stroke::NONE };
-        ui.painter().rect(r, CornerRadius::same(16), fill, line, StrokeKind::Inside);
-        let tile = Rect::from_center_size(pos2(r.left() + 36.0, r.center().y), vec2(44.0, 44.0));
+        let line = if self.light || t.ms { Stroke::new(1.0_f32, t.stroke) } else { Stroke::NONE };
+        ui.painter().rect(r, t.corner(16, 6), fill, line, StrokeKind::Inside);
+        let size = if t.ms { 52.0 } else { 44.0 };
+        let tile = Rect::from_center_size(pos2(r.left() + 14.0 + size / 2.0, r.center().y), vec2(size, size));
         self.tile(ui, tile, name, id, icons::SMALL);
         let x = tile.right() + 13.0;
         let right = r.right() - 14.0;
@@ -713,7 +730,7 @@ impl App {
     }
 
     /// The description and facts under an app's poster.
-    fn about(&self, ui: &mut Ui, a: &AppRef, info: Option<&Result<Vec<(String, String)>, String>>) {
+    pub(crate) fn about(&self, ui: &mut Ui, a: &AppRef, info: Option<&Result<Vec<(String, String)>, String>>) {
         let t = self.t;
         let get = |k: &str| -> Option<String> {
             let Some(Ok(v)) = info else { return None };
@@ -787,7 +804,10 @@ impl App {
 pub const GAP: f32 = 12.0;
 
 /// For small cards across `w`: the width they take, how many fit in a row, and their height.
-pub fn card_layout(w: f32) -> (f32, usize, f32) {
+pub fn card_layout(w: f32, ms: bool) -> (f32, usize, f32) {
+    if ms {
+        return (w, (((w + GAP) / (296.0 + GAP)) as usize).max(2), 80.0);
+    }
     let n = (((w + GAP) / (330.0 + GAP)) as usize).max(2);
     (w, n, 70.0)
 }
@@ -816,9 +836,9 @@ fn sharp_size(ui: &Ui, tex: &egui::TextureHandle) -> f32 {
 
 /// A rounded colored square with the app's first letter, until its logo arrives and for
 /// apps that have none.
-fn letter_tile(ui: &Ui, rect: Rect, name: &str, id: &str) {
+fn letter_tile(ui: &Ui, rect: Rect, corner: CornerRadius, name: &str, id: &str) {
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same((rect.width() * 0.24) as u8), tile_color(id));
+    p.rect_filled(rect, corner, tile_color(id));
     let letter = name.chars().find(|c| c.is_alphanumeric()).map_or("?".into(), |c| c.to_uppercase().to_string());
     p.text(rect.center(), Align2::CENTER_CENTER, letter, semi(rect.height() * 0.44), Color32::WHITE);
 }

@@ -6,6 +6,7 @@ mod catalog;
 mod icons;
 mod jobs;
 mod look;
+mod ms;
 mod shots;
 mod store;
 mod sys;
@@ -29,12 +30,19 @@ use sys::icon;
 use jobs::{Job, Outcome, Stage};
 use winget::{Package, Verb};
 
-const ROW_H: f32 = 64.0;
+/// How tall a list row is. In the Microsoft Store look each row is a card with a gap below.
+fn row_h(t: &T) -> f32 {
+    if t.ms { 76.0 } else { 64.0 }
+}
 
 // ---------- theme ----------
 
 #[derive(Clone, Copy)]
 pub struct T {
+    /// The Microsoft Store look, with its squarer shapes.
+    ms: bool,
+    /// The window's title bar.
+    bar: Color32,
     layer: Color32,
     card: Color32,
     card_hover: Color32,
@@ -50,10 +58,25 @@ pub struct T {
     soft: Color32,
 }
 
-fn theme(light: bool) -> T {
+impl T {
+    /// Rounded corners: `soft` in the store's own look, `square` in the Microsoft Store look.
+    fn corner(&self, soft: u8, square: u8) -> CornerRadius {
+        CornerRadius::same(if self.ms { square } else { soft })
+    }
+    fn title(&self) -> FontId {
+        semi(if self.ms { 27.0 } else { 32.0 })
+    }
+}
+
+fn theme(light: bool, ms: bool) -> T {
+    if ms {
+        return ms::theme(light);
+    }
     let c = Color32::from_rgb;
     if light {
         T {
+            ms: false,
+            bar: c(245, 247, 252),
             layer: c(245, 247, 252),
             card: Color32::WHITE,
             card_hover: c(238, 241, 249),
@@ -69,6 +92,8 @@ fn theme(light: bool) -> T {
         }
     } else {
         T {
+            ms: false,
+            bar: c(11, 14, 21),
             layer: c(11, 14, 21),
             card: c(21, 26, 36),
             card_hover: c(29, 35, 48),
@@ -85,8 +110,8 @@ fn theme(light: bool) -> T {
     }
 }
 
-fn apply_theme(ctx: &egui::Context, light: bool) {
-    let t = theme(light);
+fn apply_theme(ctx: &egui::Context, light: bool, ms: bool) {
+    let t = theme(light, ms);
     let which = if light { egui::Theme::Light } else { egui::Theme::Dark };
     let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = t.layer;
@@ -97,7 +122,7 @@ fn apply_theme(ctx: &egui::Context, light: bool) {
     v.selection.bg_fill = t.link.gamma_multiply(0.45);
     v.selection.stroke = Stroke::new(1.0_f32, t.link);
     v.hyperlink_color = t.link;
-    v.window_corner_radius = CornerRadius::same(14);
+    v.window_corner_radius = t.corner(14, 8);
     v.override_text_color = None;
     for w in [
         &mut v.widgets.noninteractive,
@@ -106,7 +131,7 @@ fn apply_theme(ctx: &egui::Context, light: bool) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(16);
+        w.corner_radius = t.corner(16, 4);
         w.expansion = 0.0;
     }
     v.widgets.inactive.weak_bg_fill = t.card;
@@ -200,7 +225,12 @@ fn btn(ui: &Ui, rect: Rect, salt: impl std::hash::Hash, label: &str, kind: Kind,
         Kind::Disabled => (t.card, Stroke::new(1.0_f32, t.divider), t.faint, reg(13.5)),
     };
     let p = ui.painter();
-    p.rect(rect, CornerRadius::same((rect.height() / 2.0) as u8), fill, stroke, StrokeKind::Inside);
+    let (stroke, font) = match kind {
+        Kind::Standard if t.ms => (Stroke::new(1.0_f32, t.divider), reg(13.0)),
+        Kind::Accent if t.ms => (stroke, reg(13.5)),
+        _ => (stroke, font),
+    };
+    p.rect(rect, t.corner((rect.height() / 2.0) as u8, 4), fill, stroke, StrokeKind::Inside);
     p.text(rect.center(), Align2::CENTER_CENTER, label, font, color);
     if kind != Kind::Disabled {
         r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -356,6 +386,8 @@ enum Action {
     /// Start an installed app.
     Launch(String),
     UpdateSelf,
+    /// The Microsoft Store look (true) or the store's own.
+    SetLook(bool),
     /// Small cards (true) or a list.
     SetCards(bool),
     /// Install new versions of Rustcrosoft Store by itself.
@@ -473,7 +505,8 @@ impl App {
         sys::install_fonts(&ctx);
         let theme_choice = load_theme();
         let light = theme_choice.unwrap_or_else(sys::windows_prefers_light);
-        apply_theme(&ctx, light);
+        let ms = setting("look").as_deref() == Some("microsoft");
+        apply_theme(&ctx, light, ms);
 
         let (tx, rx) = channel();
         jobs::clean_leftovers();
@@ -498,7 +531,7 @@ impl App {
             auto_update_self: auto_setting("auto-update-store"),
             auto_update_apps: auto_setting("auto-update-apps"),
             self_check_failed: false,
-            t: theme(light),
+            t: theme(light, ms),
             query: String::new(),
             search_open: false,
             scrolled: Default::default(),
@@ -784,8 +817,14 @@ impl App {
 
     pub fn set_light(&mut self, light: bool) {
         self.light = light;
-        self.t = theme(light);
-        apply_theme(&self.ctx, light);
+        self.t = theme(light, self.t.ms);
+        apply_theme(&self.ctx, light, self.t.ms);
+    }
+
+    /// Switches between the store's own look and the Microsoft Store one.
+    pub fn set_ms(&mut self, ms: bool) {
+        self.t = theme(self.light, ms);
+        apply_theme(&self.ctx, self.light, ms);
     }
 
     fn spawn(&self, job: impl FnOnce() -> Msg + Send + 'static) {
@@ -1253,6 +1292,10 @@ impl App {
                     self.set_light(choice.unwrap_or_else(sys::windows_prefers_light));
                 }
                 Action::CheckSelf => self.check_self_update(),
+                Action::SetLook(ms) => {
+                    self.set_ms(ms);
+                    save_setting("look", if ms { "microsoft" } else { "rustcrosoft" });
+                }
                 Action::SetCards(on) => {
                     self.cards = on;
                     save_setting("view", if on { "cards" } else { "list" });
@@ -1339,9 +1382,9 @@ impl App {
 
         // Give unused memory back to Windows when the window goes to the background.
         let focused = ctx.input(|i| i.focused);
-        if focused && self.title_color != Some(self.t.layer) {
-            self.title_color = Some(self.t.layer);
-            sys::color_title_bar(self.t.layer, self.light);
+        if focused && self.title_color != Some(self.t.bar) {
+            self.title_color = Some(self.t.bar);
+            sys::color_title_bar(self.t.bar, self.light);
         }
         if self.was_focused && !focused {
             sys::trim_memory();
@@ -1370,6 +1413,14 @@ impl App {
 
         self.turn_stage(focused);
         let full = ui.max_rect();
+        if self.t.ms {
+            self.draw_ms(ui, full, &mut actions);
+            self.toast(&ctx, full);
+            self.uninstall_dialog(&ctx, &mut actions);
+            self.apply(actions);
+            self.sync_icon_queue();
+            return;
+        }
         let backdrop = ui.painter().add(egui::Shape::Noop);
         ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
             let out = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(page_key(&self.page)).show(ui, |ui| {
@@ -1410,13 +1461,13 @@ impl App {
 
     fn settings(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let t = self.t;
-        ui.label(egui::RichText::new("Settings").font(semi(32.0)).color(t.text));
+        ui.label(egui::RichText::new("Settings").font(t.title()).color(t.text));
         ui.add_space(20.0);
 
         // Each setting is a card: icon, title and explanation, with its buttons at the right.
         let card = |ui: &mut Ui, glyph: &str, title: &str, sub: &str, right_w: f32| -> Rect {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
-            ui.painter().rect(r, CornerRadius::same(16), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
+            ui.painter().rect(r, t.corner(16, 4), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
             ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::CENTER_CENTER, glyph, reg(18.0), t.text);
             let w = (r.width() - 64.0 - right_w - 36.0).max(80.0);
             text_at(ui, pos2(r.left() + 64.0, r.center().y - 20.0), title, semi(14.5), t.text, w, 1);
@@ -1466,6 +1517,14 @@ impl App {
 
         ui.add_space(20.0);
         heading(ui, "Appearance");
+        let at = card(ui, icon::LOOK, "Design", "The store's own look, or laid out like the Microsoft Store", 270.0);
+        for (i, (label, ms)) in [("Rustcrosoft", false), ("Microsoft Store", true)].into_iter().enumerate() {
+            let b = Rect::from_min_size(pos2(at.left() + i as f32 * 138.0, at.top()), vec2(132.0, 32.0));
+            let kind = if t.ms == ms { Kind::Accent } else { Kind::Standard };
+            if btn(ui, b, ("set-look", i), label, kind, &t) && t.ms != ms {
+                actions.push(Action::SetLook(ms));
+            }
+        }
         let at = card(ui, icon::THEME, "Theme", "Windows colors, or always light or dark", 270.0);
         for (i, (label, choice)) in [("Windows", None), ("Light", Some(true)), ("Dark", Some(false))].into_iter().enumerate() {
             let b = Rect::from_min_size(pos2(at.left() + i as f32 * 92.0, at.top()), vec2(86.0, 32.0));
@@ -1486,8 +1545,11 @@ impl App {
     fn apps(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let t = self.t;
         let title = if self.category == Some(Category::Games) { "Games" } else { "Apps" };
-        ui.label(egui::RichText::new(title).font(semi(32.0)).color(t.text));
-        ui.add_space(14.0);
+        if !t.ms {
+            // The other look has it on the banner above.
+            ui.label(egui::RichText::new(title).font(t.title()).color(t.text));
+            ui.add_space(14.0);
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if chip(ui, &t, "Microsoft Store", self.store_tab) {
@@ -1579,15 +1641,15 @@ impl App {
         let w = 2.0 * 40.0 + 4.0;
         ui.add_space((ui.available_width() - w).max(0.0));
         let (all, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
-        ui.painter().rect_filled(all, CornerRadius::same(12), t.text.gamma_multiply(0.06));
+        ui.painter().rect_filled(all, t.corner(12, 5), t.text.gamma_multiply(0.06));
         for (i, (glyph, tip, cards)) in [(icon::GRID, "Small cards", true), (icon::LIST, "List", false)].into_iter().enumerate() {
             let r = Rect::from_min_size(all.min + vec2(2.0 + i as f32 * 40.0, 2.0), vec2(40.0, 30.0));
             let resp = ui.interact(r, ui.id().with(("view", i)), Sense::click());
             let on = self.cards == cards;
             if on {
-                ui.painter().rect_filled(r, CornerRadius::same(10), t.card);
+                ui.painter().rect_filled(r, t.corner(10, 4), t.card);
             } else if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(10), t.text.gamma_multiply(0.06));
+                ui.painter().rect_filled(r, t.corner(10, 4), t.text.gamma_multiply(0.06));
             }
             ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, reg(15.0), if on { t.text } else { t.weak });
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() && !on {
@@ -1599,7 +1661,7 @@ impl App {
     /// Lays `n` small cards out in rows, drawing only those on screen. Returns the ones
     /// just below the screen, whose logos are worth loading next.
     fn card_grid(&self, ui: &mut Ui, n: usize, mut card: impl FnMut(&mut Ui, Rect, usize)) -> std::ops::Range<usize> {
-        let (w, per, h) = look::card_layout(ui.available_width());
+        let (w, per, h) = look::card_layout(ui.available_width(), self.t.ms);
         let rows = n.div_ceil(per);
         let (area, _) = ui.allocate_exact_size(vec2(w, rows as f32 * (h + look::GAP) - look::GAP), Sense::hover());
         let clip = ui.clip_rect();
@@ -1683,7 +1745,7 @@ impl App {
     fn library(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let t = self.t;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Library").font(semi(32.0)).color(t.text));
+            ui.label(egui::RichText::new("Library").font(t.title()).color(t.text));
             ui.add_space(6.0);
             ui.label(egui::RichText::new(format!("{} apps", self.installed.len())).size(14.0).color(t.faint));
         });
@@ -1738,7 +1800,7 @@ impl App {
         let t = self.t;
         let w = ui.available_width();
         let (head, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-        ui.painter().text(head.left_center(), Align2::LEFT_CENTER, "Updates", semi(32.0), t.text);
+        ui.painter().text(head.left_center(), Align2::LEFT_CENTER, if t.ms { "Downloads" } else { "Updates" }, t.title(), t.text);
         let b_all = Rect::from_min_size(pos2(head.right() - 120.0, head.center().y - 16.0), vec2(120.0, 32.0));
         let b_chk = b_all.translate(vec2(-158.0, 0.0)).with_max_x(b_all.left() - 8.0);
         if !self.updates.is_empty() {
@@ -1848,12 +1910,16 @@ impl App {
     fn row(&self, ui: &mut Ui, i: usize, name: &str, id: &str, sub: &str) -> (egui::Response, Rect) {
         let t = self.t;
         let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h(&t)), Sense::click());
+        let rect = if t.ms { rect.with_max_y(rect.bottom() - 8.0) } else { rect };
         if ui.is_rect_visible(rect) {
-            if resp.hovered() {
+            if t.ms {
+                let fill = if resp.hovered() { t.card_hover } else { t.card };
+                ui.painter().rect(rect, CornerRadius::same(4), fill, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
+            } else if resp.hovered() {
                 ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(13), t.card_hover);
             }
-            if i > 0 {
+            if i > 0 && !t.ms {
                 ui.painter().hline(rect.x_range().shrink(16.0), rect.top(), Stroke::new(1.0_f32, t.divider));
             }
             let inner = rect.shrink2(vec2(16.0, 0.0));
@@ -1950,7 +2016,7 @@ impl App {
         let t = self.t;
         let mut close = false;
         let r = egui::Modal::new(egui::Id::new("uninstall"))
-            .frame(egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0_f32, t.stroke)).corner_radius(22).inner_margin(Margin::same(24)))
+            .frame(egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0_f32, t.stroke)).corner_radius(t.corner(22, 8)).inner_margin(Margin::same(24)))
             .show(ctx, |ui| {
                 ui.set_width(360.0);
                 ui.label(egui::RichText::new("Uninstall this app?").font(semi(20.0)).color(t.text));
@@ -2117,13 +2183,20 @@ fn switch(ui: &Ui, at: Rect, salt: &str, on: bool, t: &T) -> bool {
 fn icon_btn(ui: &Ui, rect: Rect, salt: impl std::hash::Hash, glyph: &str, tip: &str, t: &T) -> bool {
     let r = ui.interact(rect, ui.id().with(("icon", salt)), Sense::click());
     if r.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(15), t.divider);
+        ui.painter().rect_filled(rect, t.corner(15, 4), t.divider);
     }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, reg(13.0), t.weak);
     r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
 }
 
 fn chip(ui: &mut Ui, t: &T, label: &str, on: bool) -> bool {
+    if t.ms {
+        // Boxes; the chosen one has a blue outline.
+        let text = egui::RichText::new(label).size(13.0).color(if on { t.link } else { t.text });
+        let line = Stroke::new(if on { 1.5_f32 } else { 1.0 }, if on { t.link } else { t.divider });
+        let b = egui::Button::new(text).fill(t.card).stroke(line).corner_radius(4).min_size(vec2(0.0, 32.0));
+        return ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    }
     let text = egui::RichText::new(label).size(13.0).color(if on { t.on_accent } else { t.text });
     let b = egui::Button::new(text)
         .fill(if on { t.accent } else { t.card })
@@ -2137,7 +2210,7 @@ fn card_frame(t: &T) -> egui::Frame {
     egui::Frame::new()
         .fill(t.card)
         .stroke(Stroke::new(1.0_f32, t.stroke))
-        .corner_radius(20)
+        .corner_radius(t.corner(20, 8))
         .inner_margin(Margin::same(22))
 }
 
@@ -2149,26 +2222,27 @@ fn list_box(ui: &mut Ui, t: &T, n: usize, mut row: impl FnMut(&mut Ui, usize)) -
         return 0..0;
     }
     let top = ui.cursor().top();
-    let total = n as f32 * ROW_H;
+    let h = row_h(t);
+    let total = n as f32 * h;
     let full = Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(ui.max_rect().width(), total));
     let clip = ui.clip_rect();
     // Only the part on screen: the whole catalog would be a million pixels tall.
     let shown = full.intersect(clip.expand2(vec2(0.0, 40.0)));
-    if shown.is_positive() {
+    if shown.is_positive() && !t.ms {
         ui.painter().rect(shown, CornerRadius::same(18), t.card, Stroke::new(1.0_f32, t.stroke), StrokeKind::Inside);
     }
-    let first = (((clip.top() - top) / ROW_H).floor().max(0.0) as usize).min(n);
-    let last = ((((clip.bottom() - top) / ROW_H).ceil().max(0.0) as usize) + 1).clamp(first, n);
+    let first = (((clip.top() - top) / h).floor().max(0.0) as usize).min(n);
+    let last = ((((clip.bottom() - top) / h).ceil().max(0.0) as usize) + 1).clamp(first, n);
     let old = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
     if first > 0 {
-        ui.add_space(first as f32 * ROW_H);
+        ui.add_space(first as f32 * h);
     }
     for i in first..last {
         row(ui, i);
     }
     if last < n {
-        ui.add_space((n - last) as f32 * ROW_H);
+        ui.add_space((n - last) as f32 * h);
     }
     ui.spacing_mut().item_spacing.y = old;
     last..(last + 12).min(n)

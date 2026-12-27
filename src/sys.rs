@@ -125,6 +125,14 @@ pub mod icon {
     pub const CANCEL: &str = "\u{E711}";
     pub const GRID: &str = "\u{E80A}";
     pub const LIST: &str = "\u{E8FD}";
+    pub const HOME_FULL: &str = "\u{EA8A}";
+    pub const LOOK: &str = "\u{E771}";
+    pub const TILES: &str = "\u{ECA5}";
+    pub const GAMES: &str = "\u{E7FC}";
+    pub const CLOUD: &str = "\u{EBD3}";
+    pub const CHEVRON: &str = "\u{E76C}";
+    pub const LEFT: &str = "\u{EDD9}";
+    pub const RIGHT: &str = "\u{EDDA}";
 }
 
 // ---------- Windows API ----------

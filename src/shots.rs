@@ -24,6 +24,10 @@ pub fn run(dir: &str) {
         for _ in 0..4 {
             frame(&ctx, app, &mut renderer, &mut buf);
         }
+        while app.scroll_left != 0.0 {
+            std::thread::sleep(Duration::from_millis(8));
+            frame(&ctx, app, &mut renderer, &mut buf);
+        }
         // Let the icons of the apps on screen arrive.
         let start = Instant::now();
         while app.icons_busy() && start.elapsed() < Duration::from_secs(40) {
@@ -38,6 +42,7 @@ pub fn run(dir: &str) {
 
     app.stage_still = true;
     app.featured = 0;
+    app.set_ms(false);
     app.set_light(false);
     shot(&mut app, "1-home-dark");
 
@@ -93,7 +98,7 @@ pub fn run(dir: &str) {
         publisher: "OBS Project".into(),
         source: "winget".into(),
     };
-    app.go(Page::Detail(obs));
+    app.go(Page::Detail(obs.clone()));
     wait(&mut app, Duration::from_secs(30), |a| !a.details_loading_any());
     shot(&mut app, "6-app-page");
 
@@ -103,6 +108,30 @@ pub fn run(dir: &str) {
     app.go(Page::Home);
     app.set_light(true);
     shot(&mut app, "7-home-light");
+
+    app.set_ms(true);
+    shot(&mut app, "m1-home-light");
+    app.set_light(false);
+    shot(&mut app, "m1-home");
+    // The lower half of Home: let the page glide down.
+    app.scroll_left = -560.0;
+    shot(&mut app, "m1-home-low");
+    app.store_tab = true;
+    app.category = None;
+    app.go(Page::Apps);
+    shot(&mut app, "m2-apps");
+    app.category = Some(crate::catalog::Category::Games);
+    shot(&mut app, "m2-gaming");
+    app.go(Page::Library);
+    shot(&mut app, "m3-library");
+    app.go(Page::Updates);
+    shot(&mut app, "m4-downloads");
+    app.go(Page::Detail(obs));
+    shot(&mut app, "m6-app-page");
+    app.set_light(true);
+    shot(&mut app, "m6-app-page-light");
+    app.go(Page::Settings);
+    shot(&mut app, "m8-settings-light");
 }
 
 /// `--bench`: scrolls the Home and All apps pages at 150% scaling and prints frame times.
@@ -114,7 +143,9 @@ pub fn bench() -> String {
     let mut r = EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false);
     let mut buf = vec![[0u8, 0, 0, 255]; pw * ph];
     let mut report = String::new();
-    for page in [Page::Home, Page::Apps] {
+    let pages = [(false, Page::Home), (false, Page::Apps), (true, Page::Home), (true, Page::Apps)];
+    for (ms, page) in pages {
+        app.set_ms(ms);
         app.go(page.clone());
         let (mut ui_ms, mut px_ms) = (Vec::new(), Vec::new());
         let (mut before, mut moved) = (Vec::new(), 0);
@@ -179,11 +210,15 @@ fn wait(app: &mut App, max: Duration, done: impl Fn(&App) -> bool) {
 }
 
 fn frame(ctx: &egui::Context, app: &mut App, r: &mut EguiSoftwareRender, buf: &mut [[u8; 4]]) {
-    let input = egui::RawInput {
+    let mut input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(W as f32, H as f32))),
         focused: true,
         ..Default::default()
     };
+    if app.scroll_left != 0.0 {
+        // Only what's under the pointer scrolls.
+        input.events.push(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
+    }
     let out = ctx.run_ui(input, |ui| app.draw(ui));
     let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
     for px in buf.iter_mut() {
@@ -275,6 +310,7 @@ mod tests {
     fn live_clicks() {
         let ctx = egui::Context::default();
         let mut app = App::new(ctx.clone());
+        app.set_ms(false);
         app.stage_still = true;
         app.featured = 0;
         wait(&mut app, Duration::from_secs(60), |a| !a.all_loading);
@@ -307,6 +343,69 @@ mod tests {
         assert_eq!(app.page, Page::Search);
     }
 
+    /// The same in the Microsoft Store look, and switching between the two in Settings.
+    #[test]
+    #[ignore]
+    fn live_ms_clicks() {
+        let before = crate::setting("look").unwrap_or_else(|| "rustcrosoft".into());
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone());
+        app.set_ms(true);
+        app.stage_still = true;
+        app.featured = 0;
+        wait(&mut app, Duration::from_secs(60), |a| !a.all_loading);
+        let mut time = 0.0;
+        play(&ctx, &mut app, &mut time, vec![], 4);
+        let mut click = |app: &mut App, x: f32, y: f32| {
+            let at = pos2(x, y);
+            let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            play(&ctx, app, &mut time, vec![Event::PointerMoved(at)], 3);
+            play(&ctx, app, &mut time, vec![press(true)], 1);
+            play(&ctx, app, &mut time, vec![press(false)], 12);
+        };
+        // The rail, and the gear at the top.
+        for (y, page) in [(145.0, Page::Apps), (663.0, Page::Updates), (725.0, Page::Library), (207.0, Page::Apps), (83.0, Page::Home)] {
+            click(&mut app, 36.0, y);
+            assert_eq!(app.page, page);
+            if y == 207.0 {
+                assert_eq!(app.category, Some(crate::catalog::Category::Games));
+            }
+        }
+        // A dot under the banner, then the banner itself, and back.
+        click(&mut app, 409.0, 376.0);
+        assert_eq!(app.featured, 2, "dot");
+        click(&mut app, 300.0, 200.0);
+        assert!(matches!(&app.page, Page::Detail(a) if a.id == "Mojang.MinecraftLauncher"), "{:?}", app.page);
+        click(&mut app, 26.0, 26.0);
+        assert_eq!(app.page, Page::Home);
+        // The arrow brings the next popular apps; the first card is another app then.
+        click(&mut app, 1140.0, 426.0);
+        click(&mut app, 240.0, 480.0);
+        assert!(matches!(&app.page, Page::Detail(a) if a.id != "Mozilla.Firefox"), "{:?}", app.page);
+        // The search box is ready for typing.
+        click(&mut app, 560.0, 26.0);
+        play(&ctx, &mut app, &mut time, vec![Event::Text("krita".into())], 3);
+        assert_eq!((app.query.as_str(), &app.page), ("krita", &Page::Search));
+        app.query.clear();
+        // To the store's own look and back, with the buttons in Settings.
+        let mut click = |app: &mut App, x: f32, y: f32| {
+            let at = pos2(x, y);
+            let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            play(&ctx, app, &mut time, vec![Event::PointerMoved(at)], 3);
+            play(&ctx, app, &mut time, vec![press(true)], 1);
+            play(&ctx, app, &mut time, vec![press(false)], 12);
+        };
+        click(&mut app, 1148.0, 26.0);
+        assert_eq!(app.page, Page::Settings);
+        click(&mut app, 928.0, 649.0);
+        let (own, saved) = (!app.t.ms, crate::setting("look"));
+        click(&mut app, 1040.0, 671.0);
+        let (back, saved2) = (app.t.ms, crate::setting("look"));
+        crate::save_setting("look", &before);
+        assert!(own && saved.as_deref() == Some("rustcrosoft"), "{own} {saved:?}");
+        assert!(back && saved2.as_deref() == Some("microsoft"), "{back} {saved2:?}");
+    }
+
     /// Saves frames while Home scrolls at 150% scaling, to look for drawing mistakes.
     /// Set RC_SCROLL_DIR to the folder for the pictures.
     #[test]
@@ -316,6 +415,7 @@ mod tests {
         let (pw, ph, ppp) = (1770usize, 1140usize, 1.5f32);
         let ctx = egui::Context::default();
         let mut app = App::new(ctx.clone());
+        app.set_ms(false);
         app.stage_still = true;
         app.featured = 0;
         wait(&mut app, Duration::from_secs(60), |a| !a.all_loading && !a.loading_installed);
@@ -408,6 +508,7 @@ mod tests {
     fn trace_turn() {
         let ctx = egui::Context::default();
         let mut app = App::new(ctx.clone());
+        app.set_ms(false);
         app.stage_still = true;
         wait(&mut app, Duration::from_secs(60), |a| !a.all_loading && !a.loading_installed);
         let (mut time, mut top) = (0.0, 0.0f32);
